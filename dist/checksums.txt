@@ -1,0 +1,1 @@
+dd9b8966caeb6baa1e0704a04c38ac9b581c2265c16fb6d73eec341e1bcccd9f  mhminer-windows-amd64-v0.1.0-202612020551.exe
