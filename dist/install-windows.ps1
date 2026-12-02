@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    mhminer 安装/卸载（Windows）。注册为**开机启动的计划任务**，不依赖登录会话。
+    mhminer 安装 / 更新 / 卸载（Windows，仅 SYSTEM 开机任务，DEV-375）。
 
 .DESCRIPTION
     对应 MIGRATION.md §12.3「服务化 = 脚本」的裁决：Go 版就是任务计划/服务脚本，
@@ -8,56 +8,223 @@
 
     为什么用计划任务而不是 Windows 服务：
       - 服务（SCM）要求可应答 StartServiceCtrlDispatcher，否则启动即报 1053；
-      - 计划任务能以 SYSTEM + 开机触发跑，行为等价，且不需要额外的服务包装代码；
+      - 管理员：SYSTEM + 开机触发，行为等价，且不需要额外的服务包装代码；
       - 升级/卸载只涉及一个任务条目，运维看得见、改得动。
 
-执行前提：Windows PowerShell、计划任务 Cmdlet 与 netsh 可用，并且当前会话为管理员。
-    安装与卸载都先做管理员检查；程序以 SYSTEM、最高权限运行，因此只应安装可信二进制。
-输入参数：InstallDir、DataDir、Source、Mode、Uninstall；Source 未给时从仓库 dist/ 自动发现 Windows amd64 产物。
-输出：安装目录 exe、数据库目录、固定名计划任务、入/出防火墙规则，以及后台与状态查询提示。
-权限与副作用：需要写程序/数据目录、注册 SYSTEM 开机任务、改防火墙并启动矿池代理；会开放该 exe 的入/出流量。
+动作（DEV-366）：
+    install   = 完整部署：建目录 → 选源 → 停旧实例 → 替换 exe → 防火墙规则 → 注册任务 → 启动。
+    update    = 只更新二进制：要求已存在同一 InstallDir 的任务，停任务 → 替换 exe → 启动；
+                不重建防火墙规则、不重注册任务（避免不必要的规则空窗）。
+    uninstall = 移除任务与防火墙规则；保留程序目录和数据文件。
+
+执行前提：Windows PS 与计划任务 Cmdlet 可用，且必须以管理员身份运行；netsh 用于放行 exe。
+    -Scope auto（默认）/ system 都解析为 SYSTEM 开机任务；-Scope user（登录自启）已停用，提示后退出。
+    只应安装可信二进制。
+输入参数：Action、Scope、InstallDir、Source、SourceMode、Base、Mode、DryRun、Uninstall（兼容旧用法）、Interactive、Yes。
+    Source 是显式 exe 路径（旧用法，优先级最高）；SourceMode 选 auto|local|remote（默认 auto）：
+    local 只取脚本目录里的 exe；remote 只从 manifest 发布源下载；auto 在远程不可达/版本相同/本地更新时用本地。
+输出：安装目录 exe、同目录 mhdata 数据库、SYSTEM 开机计划任务与入/出防火墙规则。
+权限与副作用：需管理员写程序目录、注册 SYSTEM 任务并放行 exe 流量；非管理员或 user 权限直接提示退出。
 平台差异：仅适用于 Windows；形态通过任务启动参数定义，不写入数据库，也不调用 SCM 服务接口。
 失败与回滚：没有事务式回滚；覆盖 exe、删除旧规则或停止旧任务后失败，可能留下部分安装状态。
-幂等性：重装覆盖同名 exe、规则和任务；重复卸载跳过不存在的任务并删除固定规则。
-安全边界：Source 只解析并复制，不校验 Authenticode 签名、哈希或版本；本脚本不下载、不发布、不升级自身。
-卸载保留：不删除 InstallDir、DataDir 或数据库；防火墙规则按固定名删除，任务停止失败会被静默忽略。
+幂等性：install 覆盖同名 exe、规则和任务；update 只换 exe；重复卸载跳过不存在的任务并删除固定规则。
+安全边界：远程包按 manifest 的 SHA256 校验（不匹配绝不安装）；本地包若同目录有 manifest 也会校验。
+    不校验 Authenticode 签名；本脚本不下载发布清单以外的文件、不发布、不升级自身。
+卸载保留：不删除 InstallDir 或数据库；防火墙规则按固定名删除，任务停止失败会被静默忽略。
 
-.PARAMETER DataDir
-    数据底座目录（默认 $env:ProgramData\mhminer）。库文件为 <DataDir>\mhdata。
+.PARAMETER Action
+    install（默认）/ update / uninstall。update 要求已有同一 -InstallDir 的计划任务。
 
 .PARAMETER InstallDir
-    程序目录（默认 C:\mhminer）。
+    程序目录，也是数据底座所在目录：库文件固定为 <InstallDir>\mhdata，程序首启自建库。
+    未指定时一律 C:\mhminer；可用 -InstallDir 覆盖，不再使用 %ProgramData%\mhminer。
+    安装以管理员/SYSTEM 身份进行，对 C:\mhminer 有写权限；数据文件固定在同目录 mhdata。
 
 .PARAMETER Source
-    要安装的 mhminer.exe（默认取仓库 release 产物或当前目录）。
+    要安装的 mhminer.exe（显式路径优先；未给时由 SourceMode 决定本地/远程来源）。
+
+.PARAMETER SourceMode
+    安装源策略：auto（默认，远程优先）+ 本地兜底；local 只用脚本目录内的 exe；remote 只从 Base 下载。
+
+.PARAMETER Base
+    远程发布源基址（默认 https://raw.githubusercontent.com/viponedream/mhminer/main/dist，
+    可由 $env:MHMINER_INSTALL_BASE 覆盖）。只在 SourceMode 为 auto/remote 时使用。
+
+.PARAMETER Scope
+    auto（默认）/ system 都解析为 SYSTEM + 开机触发 + 防火墙规则；显式 user 会提示后退出。
+    向导不再询问安装权限，固定 system；参数名 -Scope 保留以兼容脚本化调用。
+
+.PARAMETER Interactive
+    强制进入交互向导；即使同时给了其它参数。不带任何参数且 stdin 是终端时会自动进入向导。
+
+.PARAMETER Yes
+    全部使用默认值且不提示，便于自动化脚本；非交互环境未给参数时也按默认值执行。
+
+.PARAMETER DryRun
+    只解析安装源、校验 SHA256 并打印动作与来源，不安装、不注册任务、不改防火墙；不要求管理员。
 
 .PARAMETER Mode
     运行形态。`server`（默认）= 境外服务端；`client` = 矿场端（等价于加 `-c`，只允许
     `_mhs_` 隧道接入币种）。**矿场端必须显式选 client** —— 不带 `-c` 启动时，库里的
     `_mhs_` 端口会被形态纯净性门拒绝，表现为开机静默起不来。
 
+.PARAMETER Uninstall
+    旧开关，等价于 -Action uninstall；与 -Action 同时给时以 -Uninstall 为准。
+
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1
-    powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -Mode client
-    powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -Uninstall
+    powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -Action update
+    powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -Action uninstall
+    powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -SourceMode local
+    powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -InstallDir D:\mhminer -Mode client
+    powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -DryRun
+    powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1             # 无参数 → 交互向导
+    powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -Interactive
+    powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -Yes
 #>
 [CmdletBinding()]
 param(
-    [string]$InstallDir = "C:\mhminer",
-    [string]$DataDir = (Join-Path $env:ProgramData "mhminer"),
+    [ValidateSet("install", "update", "uninstall")]
+    [string]$Action = "install",
+    [ValidateSet("auto", "system", "user")]
+    [string]$Scope = "auto",
+    [string]$InstallDir = "",
     [string]$Source = "",
     [ValidateSet("server", "client")]
     [string]$Mode = "server",
-    [switch]$Uninstall
+    [ValidateSet("auto", "local", "remote")]
+    [string]$SourceMode = "auto",
+    [string]$Base = "",
+    [switch]$DryRun,
+    [switch]$Uninstall,
+    [switch]$Interactive,
+    [switch]$Yes
 )
 
 # Cmdlet 错误视为终止式错误；netsh 等原生命令仍需结合其输出/退出码理解，不能把 Stop 当作全部失败检测。
 $ErrorActionPreference = "Stop"
 # 安装、升级、卸载共用同一任务名；任务名也是防火墙规则命名和状态查询的固定标识。
 $TaskName = "mhminer"
-
-# Fail 输出人工可读错误并立即以 1 退出当前 PowerShell 进程。
+# DEV-366：旧 -Uninstall 开关保留，行为与新 -Action uninstall 完全一致。
+if ($Uninstall) { $Action = "uninstall" }
+# Fail 输出人工可读错误并立即以 1 退出当前 PS 进程。
 function Fail($msg) { Write-Host "错误: $msg" -ForegroundColor Red; exit 1 }
+
+# DEV-368/371：权限与发布基址提前计算，供权限解析和交互向导共用。
+$explicitParams = @($PSBoundParameters.Keys | Where-Object { $_ -notin @("Interactive", "Yes") })
+$hadParams = $explicitParams.Count -gt 0
+$isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()
+    ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+# 解析发布基址：参数 > 环境变量 > 默认（与 version.rs::DEFAULT_RELEASE_BASE 同一地址）。
+$baseUrl = $Base
+if (-not $baseUrl) { $baseUrl = $env:MHMINER_INSTALL_BASE }
+if (-not $baseUrl) { $baseUrl = "https://raw.githubusercontent.com/viponedream/mhminer/main/dist" }
+$baseUrl = $baseUrl.TrimEnd("/")
+
+# DEV-373：任务定义先读一次；权限、目录与派生路径统一在向导结束后解析，
+# 避免向导里改了目录但 $db/$exe 仍是旧值。
+$task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+
+# ---- DEV-371：交互向导（无参数且连接终端时自动触发） ----
+function Read-Prompt([string]$Label, [string]$Default) {
+    $suffix = if ($Default) { " [$Default]" } else { "" }
+    $ans = Read-Host "$Label$suffix"
+    if ([string]::IsNullOrWhiteSpace($ans)) { return $Default }
+    return $ans
+}
+
+function Choose-Prompt([string]$Label, [string]$Default, [string[]]$Choices, [string[]]$Labels) {
+    if ($null -eq $Labels -or $Labels.Count -eq 0) { $Labels = $Choices }
+    $display = @()
+    $i = 1
+    foreach ($c in $Choices) { $display += "$i`:$($Labels[$i - 1])"; $i++ }
+    $defIndex = [array]::IndexOf($Choices, $Default)
+    if ($defIndex -lt 0) { $defIndex = 0 }
+    $defDisplay = "$($defIndex + 1):$($Labels[$defIndex])"
+    while ($true) {
+        $ans = (Read-Prompt "$Label ($($display -join ' | '))" $defDisplay).Trim()
+        if ([string]::IsNullOrWhiteSpace($ans) -or $ans -eq $defDisplay) { return $Default }
+        $ans = $ans.ToLowerInvariant()
+        if ($ans -match '^[0-9]+$') {
+            $idx = [int]$ans
+            if ($idx -ge 1 -and $idx -le $Choices.Count) { return $Choices[($idx - 1)] }
+        }
+        if ($ans -match '^[0-9]+:(.*)$') { $ans = $Matches[1].Trim() }
+        if ($Choices -contains $ans) { return $ans }
+        $labelIndex = [array]::IndexOf($Labels, $ans)
+        if ($labelIndex -ge 0) { return $Choices[$labelIndex] }
+        Write-Host "请输入数字 1-$($Choices.Count)、中文或英文名称：$($display -join ' | ')" -ForegroundColor Yellow
+    }
+}
+
+function Confirm-Prompt([string]$Label, [bool]$Default) {
+    $def = if ($Default) { "yes" } else { "no" }
+    return ((Choose-Prompt $Label $def @("yes", "no") @("是", "否")) -eq "yes")
+}
+
+function Run-Wizard {
+    Write-Host "== mhminer Windows 安装向导（仅 system 权限，需管理员）=="
+    $script:Action = Choose-Prompt "操作" "install" @("install", "update", "uninstall") @("安装", "更新", "卸载")
+    if ($Action -eq "uninstall") {
+        $script:Scope = "system"
+        $script:SourceMode = "auto"
+    } else {
+        $script:Scope = "system"
+        $script:SourceMode = Choose-Prompt "安装源策略" "auto" @("auto", "local", "remote") @("自动", "本地", "远程")
+        if ($SourceMode -ne "local") {
+            $script:Base = Read-Prompt "发布源基址" $baseUrl
+            $script:baseUrl = $Base.TrimEnd("/")
+        }
+        $ans = Read-Prompt "指定二进制路径（留空=按源策略探测）" ""
+        if ($ans) { $script:Source = $ans }
+
+        $defDir = $InstallDir
+        if (-not $defDir) { $defDir = "C:\mhminer" }
+        $ans = Read-Prompt "安装目录" $defDir
+        if ($ans) { $script:InstallDir = $ans }
+        if ($Action -eq "install") {
+            $script:Mode = Choose-Prompt "运行形态" "server" @("server", "client") @("服务端", "矿场端")
+        }
+    }
+
+    if ($Action -eq "uninstall" -and $task -and $task.Actions.Count -gt 0 -and $task.Actions[0].Execute) {
+        $script:InstallDir = Split-Path -Parent $task.Actions[0].Execute
+    }
+    Write-Host "配置: 操作=$Action 权限=system 源=$SourceMode 目录=$InstallDir 形态=$Mode"
+    if (-not (Confirm-Prompt "按以上配置继续" $true)) {
+        Write-Host "已取消"
+        exit 0
+    }
+}
+
+$stdinRedirected = $false
+try { $stdinRedirected = [Console]::IsInputRedirected } catch { $stdinRedirected = $false }
+if ($Interactive -or (-not $hadParams -and -not $Yes -and -not $stdinRedirected)) {
+    Run-Wizard
+} elseif (-not $hadParams -and $stdinRedirected) {
+    Write-Host "提示: 非交互环境且未给参数，使用默认配置（-Interactive 可强制向导）"
+}
+
+# DEV-373：向导结束后统一解析权限与派生路径。卸载/更新优先从已有任务反推目录。
+if (($Action -eq "uninstall" -or $Action -eq "update") -and $task -and $task.Actions.Count -gt 0) {
+    $taskExe = $task.Actions[0].Execute
+    if ($taskExe -and -not $explicitParams.Contains("InstallDir")) {
+        $InstallDir = Split-Path -Parent $taskExe
+    }
+}
+# DEV-375：仅 system 权限开机自启。user 显式拒绝；auto 固定 system；非管理员拒绝。
+if ($Scope -eq "user") {
+    Fail "仅支持 system 权限开机自启；-Scope user（登录启动）已停用"
+}
+$effectiveScope = "system"
+if (-not $isAdmin) {
+    Fail "仅支持 system 权限开机自启，请用管理员身份运行（-Scope user 已停用）"
+}
+if (-not $InstallDir) { $InstallDir = "C:\mhminer" }
+$db = Join-Path $InstallDir "mhdata"
+$exe = Join-Path $InstallDir "mhminer.exe"
+Write-Host "安装权限: $effectiveScope（管理员，SYSTEM 开机启动）"
 
 # 防火墙：按程序全路径放行（Go dist/install-windows.ps1:167-173 同款）。
 # 先删后建使重装幂等，但删除到添加之间存在短暂无规则窗口；添加失败时旧规则已经不在。
@@ -78,14 +245,161 @@ function RemoveFirewall {
     }
 }
 
-# 需要管理员：注册 SYSTEM 计划任务、改防火墙，以及写可能受保护的程序目录。
-# 即便自定义到用户可写目录，脚本仍统一要求管理员，因为 SYSTEM 任务与防火墙操作本身需要提升权限。
-$isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()
-    ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin) { Fail "请用管理员身份运行（注册计划任务需要）" }
+# DEV-365：版本拆解与比较（vX.Y.Z-<12位戳>）。缺戳/异常戳按 0，比较按四段整数逐项进行。
+function Get-VersionFromName([string]$name) {
+    $v = [pscustomobject]@{ Major = 0; Minor = 0; Patch = 0; Stamp = [int64]0; Text = "v0.0.0-0" }
+    if ($name -match '-v(\d+)\.(\d+)\.(\d+)-(\d{12})') {
+        $v.Major = [int]$Matches[1]
+        $v.Minor = [int]$Matches[2]
+        $v.Patch = [int]$Matches[3]
+        $v.Stamp = [int64]$Matches[4]
+        $v.Text = "v$($Matches[1]).$($Matches[2]).$($Matches[3])-$($Matches[4])"
+    }
+    return $v
+}
 
-if ($Uninstall) {
-    # 卸载分支不使用 Source/InstallDir，也不会复制文件；Mode 的 ValidateSet 仍在进入分支前生效。
+# DEV-367：读取已安装/运行中 exe 的版本；文件缺失或执行失败按最低版本处理。
+function Get-InstalledVersion([string]$path) {
+    $fallback = Get-VersionFromName ""
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $fallback }
+    try {
+        $out = (& $path version 2>&1 | Out-String)
+        $token = @($out -split " ") | Where-Object { $_ -like "v*-*" } | Select-Object -First 1
+        if ($token) { return (Get-VersionFromName ("-" + $token)) }
+    } catch {
+        Write-Host "提示: 无法读取已安装版本，按最低版本处理（$($_.Exception.Message)）" -ForegroundColor Yellow
+    }
+    return $fallback
+}
+
+function Test-VersionGt($a, $b) {
+    foreach ($k in @("Major", "Minor", "Patch", "Stamp")) {
+        if ([int64]$a.$k -gt [int64]$b.$k) { return $true }
+        if ([int64]$a.$k -lt [int64]$b.$k) { return $false }
+    }
+    return $false
+}
+
+# 按 SourceMode 选出最终二进制；返回 Path/Version/SourceText/Verify/Temp。
+function Resolve-Source {
+    param([string]$mode, [string]$url, [string]$explicit)
+
+    if ($explicit) {
+        if (-not (Test-Path -LiteralPath $explicit -PathType Leaf)) { Fail "找不到指定的可执行文件: $explicit" }
+        $full = (Resolve-Path -LiteralPath $explicit).Path
+        return [pscustomobject]@{
+            Path = $full; Version = (Get-VersionFromName (Split-Path -Leaf $full))
+            SourceText = "explicit(-Source)"; Verify = "未校验哈希（本地文件）"; Temp = $null
+        }
+    }
+
+    # 1) 本地：只认脚本所在目录（不是调用方 CWD），取版本最高的 Windows amd64 产物。
+    $localBest = $null
+    $localVer = Get-VersionFromName ""
+    if ($mode -ne "remote") {
+        $files = @(Get-ChildItem -LiteralPath $PSScriptRoot -File -Filter 'mhminer-windows-amd64-v*.exe' -ErrorAction SilentlyContinue)
+        $files += @(Get-ChildItem -LiteralPath $PSScriptRoot -File -Filter 'mhminer-windows-amd64.exe' -ErrorAction SilentlyContinue)
+        foreach ($f in $files) {
+            $v = Get-VersionFromName $f.Name
+            if (-not $localBest -or (Test-VersionGt $v $localVer)) { $localBest = $f; $localVer = $v }
+        }
+    }
+
+    # 2) 远程：manifest 可达时取 windows-amd64 资产名 + sha256；不可达只提示，不阻断。
+    $remote = $null
+    if ($mode -ne "local") {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            $resp = Invoke-WebRequest -Uri "$url/manifest.json" -TimeoutSec 30 -UseBasicParsing
+            # HTTP 响应 Content 是字符串；file:// 基址（本地 dist 目录）在 PS 5.1 下给的是 byte[]。
+            $content = $resp.Content
+            if ($content -is [byte[]]) { $content = [Text.Encoding]::UTF8.GetString($content) }
+            $man = $content | ConvertFrom-Json
+            $assetProp = $man.assets.PSObject.Properties["windows-amd64"]
+            if ($assetProp -and $assetProp.Value.name -and $assetProp.Value.sha256) {
+                $remote = [pscustomobject]@{
+                    Name = [string]$assetProp.Value.name
+                    Sha = ([string]$assetProp.Value.sha256).ToLowerInvariant()
+                    Version = (Get-VersionFromName ([string]$assetProp.Value.name))
+                }
+            }
+        } catch {
+            Write-Host "提示: 远程清单不可用（$url/manifest.json），改用本地安装源" -ForegroundColor Yellow
+        }
+    }
+
+    # 3) 决策：远程更新（或无本地）→ 下载校验；相同/不可达/本地更新 → 用本地。
+    $chosen = $null
+    if ($remote -and (-not $localBest -or (Test-VersionGt $remote.Version $localVer))) {
+        $tmp = [IO.Path]::GetTempFileName()
+        try {
+            Invoke-WebRequest -Uri "$url/$($remote.Name)" -OutFile $tmp -TimeoutSec 180 -UseBasicParsing
+            $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $tmp).Hash.ToLowerInvariant()
+            if ($got -ne $remote.Sha) { throw "sha256 不符（期望 $($remote.Sha)，实得 $got）" }
+            $chosen = [pscustomobject]@{
+                Path = $tmp; Version = $remote.Version; SourceText = "remote($url)"
+                Verify = "sha256 已校验（远程清单）"; Temp = $tmp
+            }
+        } catch {
+            Write-Host "警告: 远程资产不可用（$($_.Exception.Message)），不安装远程包" -ForegroundColor Yellow
+            if ($mode -eq "remote" -or -not $localBest) { Fail "无可用安装源（远程源不可用）" }
+        }
+    }
+
+    if (-not $chosen) {
+        if (-not $localBest) { Fail "无可用安装源：请把 mhminer-windows-amd64-v*.exe 放到 $PSScriptRoot，或用 -Source 指定 / 修复远程源" }
+        $verify = "未校验哈希（本地文件）"
+        $localManifest = Join-Path $PSScriptRoot "manifest.json"
+        if (Test-Path -LiteralPath $localManifest -PathType Leaf) {
+            try {
+                $lm = Get-Content -LiteralPath $localManifest -Raw | ConvertFrom-Json
+                $lp = $lm.assets.PSObject.Properties["windows-amd64"]
+                if ($lp -and $lp.Value.name -eq $localBest.Name) {
+                    $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $localBest.FullName).Hash.ToLowerInvariant()
+                    if ($got -ne ([string]$lp.Value.sha256).ToLowerInvariant()) { Fail "本地二进制 sha256 与同目录 manifest 不符" }
+                    $verify = "sha256 已校验（本地清单）"
+                }
+            } catch { Fail "本地清单校验失败: $($_.Exception.Message)" }
+        }
+        $chosen = [pscustomobject]@{
+            Path = $localBest.FullName; Version = $localVer
+            SourceText = "local($PSScriptRoot)"; Verify = $verify; Temp = $null
+        }
+    }
+    return $chosen
+}
+
+# --DryRun 不要求管理员：只做解析与校验，调用方可以先确认会装哪个来源。
+if ($DryRun -and $Action -eq "uninstall") {
+    Write-Host "动作:    uninstall"
+    Write-Host "安装权限: $effectiveScope"
+    Write-Host "程序目录: $InstallDir"
+    Write-Host "dry-run: 将移除计划任务 $TaskName 与防火墙规则（保留 $InstallDir 及其中数据）"
+    exit 0
+}
+if ($DryRun) {
+    $resolved = Resolve-Source $SourceMode $baseUrl $Source
+    Write-Host "动作:    $Action"
+    Write-Host "安装权限: $effectiveScope"
+    Write-Host "程序目录: $InstallDir"
+    Write-Host "数据文件: $db"
+    Write-Host "安装源:  $($resolved.SourceText)"
+    Write-Host "版本:    $($resolved.Version.Text)"
+    Write-Host "文件:    $($resolved.Path)"
+    Write-Host "校验:    $($resolved.Verify)"
+    $installedVer = Get-InstalledVersion $exe
+    Write-Host "已安装版本: $($installedVer.Text)"
+    if (Test-VersionGt $resolved.Version $installedVer) {
+        Write-Host "决策:      候选版本更高，可继续"
+    } else {
+        Write-Host "决策:      当前版本不低于候选版本，将跳过"
+    }
+    if ($resolved.Temp) { Remove-Item -LiteralPath $resolved.Temp -Force -ErrorAction SilentlyContinue }
+    Write-Host "dry-run: 仅解析安装源，未安装、未注册任务、未改防火墙"
+    exit 0
+}
+
+if ($Action -eq "uninstall") {
     if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
         # 停止失败被静默忽略，随后仍删除任务定义；不等候任务状态，也不保证子进程已经全部退出。
         Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
@@ -97,80 +411,94 @@ if ($Uninstall) {
     }
     # 无论任务先前是否存在都尝试清理两条固定规则；规则删除错误被重定向丢弃。
     RemoveFirewall
-    Write-Host "已移除防火墙规则"
-    # 故意**不删**数据目录：卸载程序不等于销毁配置与凭据
-    Write-Host "数据目录保留在 $DataDir（如需删除请手动处理）"
+    Write-Host "防火墙规则: 已移除"
+    # 故意**不删**程序目录与数据库：卸载程序不等于销毁配置与凭据。
+    Write-Host "已保留 $InstallDir（含数据文件 $db，如需删除请手动处理）"
     exit 0
 }
 
-if (-not $Source) {
-    # 编译产物统一在 dist\（scripts/build-windows.ps1 产出），不再退回 target/release。
-    # 只接受 Windows amd64 命名，先收集带戳 exe 再收集无戳 exe；不按版本新旧做语义校验。
-    $candidates = @(Get-ChildItem -Path (Join-Path $PSScriptRoot '..\dist') -File -Filter 'mhminer-windows-amd64-v*.exe' -ErrorAction SilentlyContinue)
-    $candidates += @(Get-ChildItem -Path (Join-Path $PSScriptRoot '..\dist') -File -Filter 'mhminer-windows-amd64.exe' -ErrorAction SilentlyContinue)
-    # 取枚举结果首项；若 dist/ 同时有多个版本，安装结果取决于 Get-ChildItem 的返回顺序。
-    $Source = $candidates | Select-Object -First 1 -ExpandProperty FullName
-    if (-not $Source) { Fail "找不到 dist\mhminer-windows-amd64-v*.exe，先运行 scripts\build-windows.ps1 或用 -Source 指定" }
+# DEV-366：update 只换二进制，必须命中同一 InstallDir 的已有任务，避免更新到新目录却仍启动旧路径。
+if ($Action -eq "update" -and -not $task) {
+    Fail "未找到已有计划任务 $TaskName，请先执行 -Action install"
 }
-# 相对 Source 以调用方当前目录为基准；Resolve-Path 同时把源路径固定为绝对路径。
-$Source = (Resolve-Path $Source).Path
+if ($Action -eq "update" -and $task.Actions.Count -gt 0) {
+    $existingExe = $task.Actions[0].Execute
+    if ($existingExe -and $existingExe -ne $exe) {
+        Fail "现有任务指向 $existingExe，与 -InstallDir $InstallDir 不一致；请用相同 -InstallDir，或改用 -Action install"
+    }
+}
 
-# 1) 目录：安装与数据目录可幂等创建，但 New-Item 不会迁移或修复其中的现有数据库。
-New-Item -ItemType Directory -Force -Path $InstallDir, $DataDir | Out-Null
-$exe = Join-Path $InstallDir "mhminer.exe"
+# DEV-365：解析最终来源；远程下载包落在临时文件，复制后回收。
+$resolved = Resolve-Source $SourceMode $baseUrl $Source
+Write-Host "动作:    $Action"
+Write-Host "安装源:  $($resolved.SourceText)"
+Write-Host "版本:    $($resolved.Version.Text)"
+Write-Host "校验:    $($resolved.Verify)"
+$installedVer = Get-InstalledVersion $exe
+Write-Host "已安装版本: $($installedVer.Text)"
+if (-not (Test-VersionGt $resolved.Version $installedVer)) {
+    Write-Host "当前版本不低于候选版本（$($installedVer.Text) >= $($resolved.Version.Text)），跳过 $Action" -ForegroundColor Yellow
+    if ($resolved.Temp) { Remove-Item -LiteralPath $resolved.Temp -Force -ErrorAction SilentlyContinue }
+    exit 0
+}
+
+# 1) 目录：以管理员身份创建程序目录；数据文件由程序首启自建，本脚本不预建、不迁移、不提示。
+try {
+    New-Item -ItemType Directory -Force -Path $InstallDir -ErrorAction Stop | Out-Null
+} catch {
+    Fail "无法创建程序目录 $InstallDir：$($_.Exception.Message)"
+}
 
 # 2) 停旧实例再覆盖（运行中的 exe 不能覆盖，但安装期不是自更新，直接停更稳）。
 # 只停止由本脚本命名任务启动的实例；停止错误被忽略，固定等待 800ms 也不是进程退出完成通知。
-if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+if ($task) {
     Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 800
 }
 # -Force 覆盖旧 exe，但没有 .bak/回滚副本；若源与目标是同一文件或文件仍被占用，会在这里失败。
-Copy-Item -Force $Source $exe
-Write-Host "已安装: $exe"
-# 只有复制成功后才改防火墙；规则按新 exe 全路径建立，不按端口或协议限制。
-EnsureFirewall
+try {
+    Copy-Item -Force $resolved.Path $exe -ErrorAction Stop
+} catch {
+    Fail "无法写入 $exe：$($_.Exception.Message)"
+}
+if ($resolved.Temp) { Remove-Item -LiteralPath $resolved.Temp -Force -ErrorAction SilentlyContinue }
+Write-Host "已$(if ($Action -eq 'update') {'更新'} else {'安装'}): $exe"
 
-# 3) 首次启动前先建库/迁移？——不自动猜：库里若还是 Go v13，服务会拒绝启动并打印提示。
-#    这里只提示用户手动执行迁移，避免"安装脚本悄悄改了用户数据"。
-$db = Join-Path $DataDir "mhdata"
-if (-not (Test-Path $db)) {
-    Write-Host "提示: 数据底座尚未建立（$db）。"
-    Write-Host "     全新安装: 直接启动即自动建库（出厂账号 admin/admin，首登会强制改密）。"
-    Write-Host "     从 Go 版迁移: 先运行  `"$exe`" migrate --from <旧 data> --to `"$db`""
+# 3) 防火墙与任务注册只在 install 做；update 保留已就位的规则与任务定义，避免规则空窗。
+if ($Action -eq "install") {
+    EnsureFirewall
+    # 任务动作只传 -data 和可选 -c；不指定 HTTP 端口，实际监听配置以数据库/程序默认为准。
+    $modeArgs = if ($Mode -eq "client") { " -c" } else { "" }
+    # 数据库路径用双引号包围，允许其中包含空格；WorkingDirectory 使用安装目录。
+    $actionObj = New-ScheduledTaskAction -Execute $exe -Argument "-data `"$db`"$modeArgs" -WorkingDirectory $InstallDir
+    # SYSTEM + 开机触发，不依赖交互登录；StartWhenAvailable 补偿错过的开机启动。
+    $trigger = New-ScheduledTaskTrigger -AtStartup
+    $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+    # 电池模式下仍运行/不停止；失败最多每分钟重启三次，ExecutionTimeLimit=0 表示不设置运行时限。
+    $settings = New-ScheduledTaskSettingsSet `
+        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
+        -ExecutionTimeLimit ([TimeSpan]::Zero)
+    # -Force 覆盖同名任务的旧定义；注册成功前，旧任务已在复制阶段被停止，因此失败时不会自动恢复旧服务。
+    Register-ScheduledTask -TaskName $TaskName -Action $actionObj -Trigger $trigger -Principal $principal `
+        -Settings $settings -Description "mhminer 矿池代理" -Force | Out-Null
+    $scopeLabel = "SYSTEM，开机启动"
+    Write-Host "已注册计划任务: $TaskName（$scopeLabel，形态=$Mode）"
+} else {
+    Write-Host "已保留现有计划任务与防火墙规则（update 只替换二进制）"
 }
 
-# 4) 计划任务：SYSTEM / 开机启动 / 无时间限制 / 失败重启。
-# 单文件启动形态：不带子命令（与 Go 版一致）；矿场端追加 -c（形态由启动参数定义，不落库）。
-# 任务动作只传 -data 和可选 -c；不指定 HTTP 端口，实际监听配置以数据库/程序默认为准。
-$modeArgs = if ($Mode -eq "client") { " -c" } else { "" }
-# 数据库路径用双引号包围，允许其中包含空格；WorkingDirectory 使用安装目录。
-$action = New-ScheduledTaskAction -Execute $exe -Argument "-data `"$db`"$modeArgs" -WorkingDirectory $InstallDir
-# 开机触发不依赖任何交互登录；StartWhenAvailable 会补偿错过的开机启动。
-$trigger = New-ScheduledTaskTrigger -AtStartup
-# SYSTEM + ServiceAccount + Highest 是管理员权限的无人值守任务，不保存用户密码。
-$principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
-# 电池模式下仍运行/不停止；失败最多每分钟重启三次，ExecutionTimeLimit=0 表示不设置运行时限。
-$settings = New-ScheduledTaskSettingsSet `
-    -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-    -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
-    -ExecutionTimeLimit ([TimeSpan]::Zero)
-# -Force 覆盖同名任务的旧定义；注册成功前，旧任务已在复制阶段被停止，因此失败时不会自动恢复旧服务。
-Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal `
-    -Settings $settings -Description "mhminer 矿池代理" -Force | Out-Null
-Write-Host "已注册计划任务: $TaskName（SYSTEM，开机启动，形态=$Mode）"
-
-# 注册后立即手动启动，不必等待下次开机；固定等待两秒只用于粗略观察，不检测任务状态或端口就绪。
+# 注册/替换后立即启动，不必等待下次开机；固定等待两秒只用于粗略观察，不检测任务状态或端口就绪。
 Start-ScheduledTask -TaskName $TaskName
 Start-Sleep -Seconds 2
 
-# 5) 告诉用户从哪进后台（不打印口令：`-show-credentials` 才是唯一出口）。
+# 4) 告诉用户从哪进后台（不打印口令：`-show-credentials` 才是唯一出口）。
 # 所有命令都只是输出给操作者，脚本不会自动读取账号、探测 Web 端口或验证任务确实保持运行。
 Write-Host ""
 Write-Host "完成。后台地址: http://127.0.0.1:<web_port>/  （默认 8888，以设置页为准）"
 Write-Host "查看账号口令: & `"$exe`" -show-credentials -data `"$db`""
 Write-Host "查看运行状态: Get-ScheduledTask -TaskName $TaskName | Get-ScheduledTaskInfo"
-Write-Host "卸载:         powershell -File scripts\install-windows.ps1 -Uninstall"
+Write-Host "卸载:         powershell -File scripts\install-windows.ps1 -Action uninstall"
 if ($Mode -eq "client") {
     Write-Host "形态:         矿场端（-c）—— 管理面币种仅 _mhs_，抽水入口已锁"
 }
