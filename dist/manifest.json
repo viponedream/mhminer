@@ -1,6 +1,6 @@
 {
-  "version": "v0.1.0-202612022036",
-  "generated_at": "2026-12-02T12:41:29.6548857Z",
+  "version": "v0.1.0-202612022044",
+  "generated_at": "2026-12-02T12:45:59.6980543Z",
   "schema_version": 4,
   "integrity_algorithm": "HMAC-SHA256/MHINT-v1",
   "assets": {
@@ -15,8 +15,8 @@
       "size": 9851288
     },
     "windows-amd64": {
-      "name": "mhminer-windows-amd64-v0.1.0-202612022036.exe",
-      "sha256": "50e7a3e8b93c1bb449ac5d4b928248f3f62a198de2869a5066a1e8d8c2aed018",
+      "name": "mhminer-windows-amd64-v0.1.0-202612022044.exe",
+      "sha256": "339d776681e9b87c7ef7b78a6ae90bb9ba1f022b4d120250e2f593a43eacf61f",
       "size": 12802560
     }
   }
