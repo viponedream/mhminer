@@ -12,7 +12,62 @@
 - 三平台安装脚本：开机自启、本地/远程双源、sha256 校验、版本门槛（同版本不重装）
 - 自更新：后台一键更新；systemd 服务下原地替换二进制，不中断服务
 
-## 快速安装（开机自启）
+## 在线一键安装
+
+两种方式任选其一：**直接执行**（最省事）或**下载到本地再执行**（可先审阅脚本内容）。脚本都会从仓库发布源下载最新二进制、按 sha256 校验，并以 system/root 权限安装为开机自启服务。**必须以 root 或管理员身份运行**。
+
+### 方法一：直接执行（复制即装）
+
+Linux：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/viponedream/mhminer/main/scripts/install-linux.sh | sudo bash
+```
+
+macOS：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/viponedream/mhminer/main/scripts/install-macos.sh | sudo bash
+```
+
+Windows（以管理员身份打开 PowerShell）：
+
+```powershell
+iwr -useb https://raw.githubusercontent.com/viponedream/mhminer/main/scripts/install-windows.ps1 | iex
+```
+
+Windows 的 `iex` 方式会进入中文交互向导，按提示选择即可；Linux/macOS 通过管道执行时不进向导，直接按默认配置安装。
+
+### 方法二：下载到本地再执行（可先审阅脚本内容）
+
+Linux：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/viponedream/mhminer/main/scripts/install-linux.sh -o install-linux.sh
+chmod +x install-linux.sh
+sudo ./install-linux.sh
+```
+
+macOS：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/viponedream/mhminer/main/scripts/install-macos.sh -o install-macos.sh
+chmod +x install-macos.sh
+sudo ./install-macos.sh
+```
+
+Windows（以管理员身份打开 PowerShell）：
+
+```powershell
+iwr -useb https://raw.githubusercontent.com/viponedream/mhminer/main/scripts/install-windows.ps1 -OutFile install-windows.ps1
+powershell -ExecutionPolicy Bypass -File .\install-windows.ps1
+```
+
+下载到本地后可用 `--yes`（Linux/macOS）或 `-Yes`（Windows）跳过交互向导全自动安装；也可把对应平台的二进制放到脚本同目录，用 `--source local` / `-SourceMode local` 完全离线安装。
+
+在线安装走远程发布源（`auto` 模式），需要能访问 `raw.githubusercontent.com`，且仓库中存在 `dist/manifest.json` 与对应平台的二进制资产；**只上传脚本而没有 `dist/` 资产时，安装会因找不到可用源而退出**。若要离线安装或换用自己的发布源，见下面的“从仓库文件安装”与“安装源”小节。仓库地址变化时，把上面 URL 换成对应仓库的 `raw.githubusercontent.com/<用户>/<仓库>/main/scripts/...` 即可。
+
+## 从仓库文件安装（开机自启）
 
 安装器**只支持 system/root 权限**（开机自启）；用户登录后才启动的 user 权限已停用。必须以管理员或 root 运行，否则会提示后退出。
 
