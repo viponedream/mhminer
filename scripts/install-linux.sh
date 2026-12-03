@@ -153,20 +153,15 @@ confirm() {
 run_wizard() {
   local act def_dir ans
   echo "== mhminer 安装向导（仅 system 权限，需 root）== " >&2
-  act="$(choose "操作" "install" "安装:install" "卸载:uninstall")"
+  act="$(choose "操作" "install" "安装:install" "更新:update" "卸载:uninstall")"
   if [ "$act" = "uninstall" ]; then
     UNINSTALL=1
     SCOPE="system"
     SOURCE_MODE="auto"
   else
     SCOPE="system"
-    SOURCE_MODE="$(choose "安装源策略" "auto" "自动:auto" "本地:local" "远程:remote")"
-    if [ "$SOURCE_MODE" != "local" ]; then
-      ans="$(prompt "发布源基址" "$BASE")"
-      BASE="${ans%/}"
-    fi
-    ans="$(prompt "指定二进制路径（留空=按源策略探测）" "")"
-    if [ -n "$ans" ]; then BIN="$ans"; fi
+    # DEV-377：源策略固定 auto（先远程、版本不更高或不可达时用脚本目录的本地包），向导不再询问。
+    SOURCE_MODE="auto"
 
     def_dir="/root/mhminer"
     ans="$(prompt "安装目录" "$def_dir")"
@@ -218,18 +213,82 @@ systemctl_ctl() {
   systemctl "$@"
 }
 
+# DEV-394：版本不更高而跳过二进制替换时也要确认开机自启；install/update 正常路径复用同一函数。
+ensure_unit() {
+  TEMPLATE="$(dirname "$0")/$UNIT"
+  if [ "$DIR" = "/root/mhminer" ] && [ "$MODE" = "server" ] && [ -f "$TEMPLATE" ]; then
+    install -m 0644 "$TEMPLATE" "$UNIT_DIR/$UNIT"
+    echo "unit 来源: $TEMPLATE"
+  else
+    cat > "$UNIT_DIR/$UNIT" <<EOF
+[Unit]
+Description=mhminer 矿池代理
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=$DIR
+# 单文件启动形态：不带子命令，与 Go 版一致（service 起来即服务全部端口+管理面）
+# 矿场端追加 -c：形态由启动参数定义，不落库（去掉参数重启即回全功能）
+ExecStart=$DIR/mhminer$MODE_ARGS
+Restart=on-failure
+RestartSec=5
+# 万级连接 fd 上限（Go mhminer.service:13 同款）：不放开会先撞 fd 限制再谈连接数上限
+LimitNOFILE=65536
+# 优雅退出：程序在 SIGINT/SIGTERM 上关监听；这里给足排空时间（Go 为 30s）。
+# TimeoutStopSec 到期后 systemd 可强制结束进程，因此它不是无限等待，也不保证所有连接都已排空。
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+[Install]
+WantedBy=$UNIT_TARGET
+EOF
+  fi
+  systemctl_ctl daemon-reload
+  systemctl_ctl enable --now "$UNIT"
+  if ! systemctl_ctl is-enabled "$UNIT" >/dev/null 2>&1; then
+    echo "警告: $UNIT 未处于 enabled，开机自启未恢复" >&2
+    return 1
+  fi
+  echo "开机自启: 已确认 $UNIT enabled 并运行"
+}
+
 if [ "$UNINSTALL" = "1" ]; then
   if [ "$DRY_RUN" = "1" ]; then
-    echo "dry-run: 将移除 $UNIT_DIR/$UNIT（保留 $DIR 与 $DATA）"
+    echo "dry-run: 将停止服务、取消开机自启并移除 $UNIT_DIR/$UNIT（保留 $DIR 与 $DATA）"
     exit 0
   fi
-  # 仅 system 权限：停止并取消开机启用；总线不可用时错误被吞掉，后续仍尝试删除 unit。
+  # 仅 system 权限：停止并取消开机启用；总线不可用时错误被吞掉，后续仍按 exe 路径兜底。
   systemctl_ctl disable --now "$UNIT" 2>/dev/null || true
+  # DEV-393：等 systemd 真正停完，最多 10s；仍 active 就报错退出，不留"卸载了还在跑"。
+  state="$(systemctl_ctl is-active "$UNIT" 2>/dev/null || true)"
+  i=0
+  while [ "$state" = "active" ] && [ "$i" -lt 40 ]; do
+    sleep 0.25
+    i=$((i + 1))
+    state="$(systemctl_ctl is-active "$UNIT" 2>/dev/null || true)"
+  done
+  # 兜底：只结束安装目录下这一份 exe，避免误杀手工启动的同名程序。
+  target="$(readlink -f "$DIR/mhminer" 2>/dev/null || printf '%s\n' "$DIR/mhminer")"
+  for proc in /proc/[0-9]*; do
+    pid="${proc##*/}"
+    exe="$(readlink "$proc/exe" 2>/dev/null || true)"
+    case "$exe" in
+      "$target"|"$target (deleted)") kill "$pid" 2>/dev/null || true ;;
+    esac
+  done
+  sleep 0.5
+  state="$(systemctl_ctl is-active "$UNIT" 2>/dev/null || true)"
   # 只删除服务定义，不删除安装目录、二进制或数据库；rm -f 让重复卸载保持幂等。
   rm -f "$UNIT_DIR/$UNIT"
   # 重新加载对应权限的 systemd 配置；失败只报告被抑制，脚本仍以成功退出。
   systemctl_ctl daemon-reload || true
-  echo "已移除 $UNIT（数据目录 $DATA 保留：卸载程序不等于销毁配置与凭据）"
+  echo "后台已停止、开机自启已取消，已移除 $UNIT（数据目录 $DATA 保留：卸载程序不等于销毁配置与凭据）"
+  if [ "$state" = "active" ]; then
+    echo "警告: $UNIT 仍报告 active，请手工检查" >&2
+    exit 1
+  fi
   exit 0
 fi
 
@@ -357,6 +416,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# DEV-378：已安装版本提前读取（本地 exe 的 version 子命令，不下载），供三方预检使用。
+INSTALLED_EXE="$DIR/mhminer"
+INSTALLED_VER="$(installed_version "$INSTALLED_EXE")"
+
 CHOSEN=""
 CHOSEN_VER=""
 CHOSEN_SOURCE=""
@@ -404,6 +467,22 @@ else
     fi
   fi
 
+  # DEV-378：三方预检——候选版本（远程/脚本目录取最高）不高于已安装版本时直接退出，
+  # 此时尚未下载任何二进制，避免“下载完才发现版本相同”。
+  candidate_ver="$CHOSEN_VER"
+  if [ -n "$remote_name" ] && { [ -z "$CHOSEN" ] || version_gt "$remote_ver" "$CHOSEN_VER"; }; then
+    candidate_ver="$remote_ver"
+  fi
+  echo "已安装版本:   $INSTALLED_VER  ($INSTALLED_EXE)"
+  echo "脚本目录版本: ${CHOSEN_VER:-无}  ($SCRIPT_DIR)"
+  echo "远程版本:     ${remote_ver:-不可用}  ($BASE/manifest.json)"
+  if [ -n "$candidate_ver" ] && ! version_gt "$candidate_ver" "$INSTALLED_VER"; then
+    echo "当前版本不低于候选版本（$INSTALLED_VER >= $candidate_ver），跳过二进制替换（未下载二进制）"
+    # DEV-394：卸载只删 unit、保留二进制；版本相同也要把开机自启补回来。
+    ensure_unit
+    exit 0
+  fi
+
   if [ -n "$remote_name" ] && { [ -z "$CHOSEN" ] || version_gt "$remote_ver" "$CHOSEN_VER"; }; then
     # 远程更新（或无本地源）：下载并校验；失败时除 remote 严格模式外回落本地。
     remote_ok=1
@@ -435,16 +514,14 @@ else
 fi
 
 echo "程序目录: $DIR"
-echo "数据文件: $DATA"
 echo "安装源:  $CHOSEN_SOURCE"
 echo "版本:    $CHOSEN_VER"
 echo "文件:    $CHOSEN"
 echo "校验:    $VERIFY"
-INSTALLED_EXE="$DIR/mhminer"
-INSTALLED_VER="$(installed_version "$INSTALLED_EXE")"
-echo "已安装版本: $INSTALLED_VER"
+# DEV-378：三方预检已在下载前完成；此处保留兜底，正常路径不会触发。
 if ! version_gt "$CHOSEN_VER" "$INSTALLED_VER"; then
-  echo "当前版本不低于候选版本（$INSTALLED_VER >= $CHOSEN_VER），跳过安装"
+  echo "当前版本不低于候选版本（$INSTALLED_VER >= $CHOSEN_VER），跳过二进制替换（未下载二进制）"
+  ensure_unit
   exit 0
 fi
 echo "决策:      候选版本更高，可继续"
@@ -455,7 +532,7 @@ if [ "$DRY_RUN" = "1" ]; then
 fi
 
 # 安装目录与系统 unit 父目录可幂等创建；unit 目录是系统级路径，root 权限已在上游校验。
-# 注意 DATA 是**数据库文件路径**（程序把 -data 当库名，在其旁生成 .key/.lock），不是目录：
+# 注意 DATA 是**数据库文件路径**（程序默认在 exe 同目录用 mhdata，并在其旁生成 .key/.lock），不是目录：
 # 不能 mkdir -p 它，否则 sqlite 把目录当库文件打开会报 "unable to open database file"。
 # 程序首启会自行创建库文件；若目录已存在（历史脚本遗留）也不动它，交由用户处理。
 mkdir -p "$DIR" "$UNIT_DIR"
@@ -464,44 +541,8 @@ install -m 0755 "$CHOSEN" "$DIR/mhminer"
 echo "已安装: $DIR/mhminer"
 
 # 单实例锁由程序自己拿（<库>.lock），脚本不做任何抢占。
-# unit 来源：默认 server 安装（/root/mhminer、无 -c）且随附独立模板存在时优先复制它
-# （单一事实源）；自定义 --dir 需替换路径、client 模式需追加 -c、或模板随包缺失时，
-# 回落到内联生成。内联 heredoc 未加引号，使 DIR、DATA 和 MODE_ARGS 展开；路径空白不自动保护。
-# 系统级 unit 无 User= 字段即以 root 运行，与安装目录属主一致（DEV-362 自更新需目录写权限）。
-TEMPLATE="$(dirname "$0")/$UNIT"
-if [ "$DIR" = "/root/mhminer" ] && [ "$MODE" = "server" ] && [ -f "$TEMPLATE" ]; then
-  install -m 0644 "$TEMPLATE" "$UNIT_DIR/$UNIT"
-  echo "unit 来源: $TEMPLATE"
-else
-cat > "$UNIT_DIR/$UNIT" <<EOF
-[Unit]
-Description=mhminer 矿池代理
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-WorkingDirectory=$DIR
-# 单文件启动形态：不带子命令，与 Go 版一致（service 起来即服务全部端口+管理面）
-# 矿场端追加 -c：形态由启动参数定义，不落库（去掉参数重启即回全功能）
-ExecStart=$DIR/mhminer -data $DATA$MODE_ARGS
-Restart=on-failure
-RestartSec=5
-# 万级连接 fd 上限（Go mhminer.service:13 同款）：不放开会先撞 fd 限制再谈连接数上限
-LimitNOFILE=65536
-# 优雅退出：程序在 SIGINT/SIGTERM 上关监听；这里给足排空时间（Go 为 30s）。
-# TimeoutStopSec 到期后 systemd 可强制结束进程，因此它不是无限等待，也不保证所有连接都已排空。
-KillSignal=SIGTERM
-TimeoutStopSec=30
-
-[Install]
-WantedBy=$UNIT_TARGET
-EOF
-fi
-
-# 先重载 unit 定义，再启用并立即启动；两步均失败时由 set -e 终止，但不会撤销已写文件。
-systemctl_ctl daemon-reload
-systemctl_ctl enable --now "$UNIT"
+# unit 生成/重载/启用统一走 ensure_unit，版本跳过分支也复用它。
+ensure_unit
 # 系统级 unit 开机自启，不依赖登录会话，无需 linger。
 
 # 以下全部是操作提示，不会自动查询状态、跟踪日志或读取账号；实际端口以程序配置为准。
@@ -513,7 +554,7 @@ echo "完成。状态:  $STATUS_CMD"
 echo "日志:        $LOG_CMD"
 echo "后台地址:    http://127.0.0.1:<web_port>/ （默认 8888，以设置页为准）"
 # 账号查询需要用户另行执行，因此安装过程不会把敏感信息写到日志或 unit。
-echo "账号口令:    $DIR/mhminer -show-credentials -data $DATA"
+echo "账号口令:    $DIR/mhminer -show-credentials"
 # 仅 client 分支追加矿场端说明；条件表达式返回非零不会使 set -e 退出，因为它位于命令替换中。
 echo "形态:        $MODE$([ "$MODE" = client ] && echo '（矿场端：管理面仅 _mhs_ 币种，抽水入口已锁）')"
 echo "卸载:        $UNINSTALL_CMD"

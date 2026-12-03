@@ -17,7 +17,7 @@
 # DEV-371：不带参数且 stdin 是终端时进入交互向导；--interactive 强制，--yes 全程用默认值。
 #
 # 用法:
-#   sudo bash install-macos.sh [server|farm] [二进制路径] [--scope auto|system] [--source auto|local|remote] [--base <url>] [--dry-run]
+#   sudo bash install-macos.sh [server|farm] [二进制路径] [--scope auto|system] [--dir <dir>] [--source auto|local|remote] [--base <url>] [--dry-run]
 #   bash install-macos.sh                         # 无参数 → 交互向导
 #   bash install-macos.sh --interactive           # 强制向导
 #   bash install-macos.sh --yes                   # 全部默认值，无提示
@@ -26,8 +26,8 @@
 # 执行前提：macOS 与可用的 launchctl/plutil + root/sudo（仅 system 权限开机自启）；远程源可选 curl 或 wget。
 #   默认 auto 会尝试远程；离线时自动回落到脚本目录内的本地二进制。
 # 输入参数：位置参数 server / farm / uninstall（farm = Windows/Linux 的 client）；
-#   可选 --scope auto|system（user 会被拒绝）、--bin <文件>、--source、--base、--dry-run、--interactive|-i、--yes|-y、-h|--help。
-# 输出：/Library/mhminer 与 /Library/LaunchDaemons 下的 plist 与 logs。
+#   可选 --scope auto|system（user 会被拒绝）、--dir <目录>、--bin <文件>、--source、--base、--dry-run、--interactive|-i、--yes|-y、-h|--help。
+# 输出：默认 /Library/mhminer（可用 --dir 覆盖）与 /Library/LaunchDaemons 下的 plist 与 logs。
 # 权限与副作用：只写 /Library 并需 root，覆盖二进制并加载 LaunchDaemon；非 root 或非 system 权限直接提示退出。
 #   RunAtLoad + KeepAlive 会开机自启并在进程退出后反复拉起，卸载前不会自动停止数据写入。
 # 平台差异：固定用 system 域 launchd；兼容 bootstrap/bootout 与旧 load/unload。
@@ -83,6 +83,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     server|farm|uninstall) MODE="$1"; shift ;;
     --scope) SCOPE="$2"; shift 2 ;;
+    --dir) INSTALL_DIR="$2"; shift 2 ;;
     --bin) SRC="$2"; shift 2 ;;
     --source) SOURCE_MODE="$2"; shift 2 ;;
     --base) BASE="${2%/}"; shift 2 ;;
@@ -152,21 +153,21 @@ confirm() {
 }
 
 run_wizard() {
-  local ans
+  local act ans
   echo "== mhminer macOS 安装向导（仅 system 权限，需 root）== " >&2
-  MODE="$(choose "操作" "server" "安装:server" "矿场:farm" "卸载:uninstall")"
-  if [ "$MODE" != "uninstall" ]; then
+  act="$(choose "操作" "install" "安装:install" "更新:update" "卸载:uninstall")"
+  if [ "$act" = "uninstall" ]; then
+    MODE="uninstall"
+  else
     SCOPE="system"
-    SOURCE_MODE="$(choose "安装源策略" "auto" "自动:auto" "本地:local" "远程:remote")"
-    if [ "$SOURCE_MODE" != "local" ]; then
-      ans="$(prompt "发布源基址" "$BASE")"
-      BASE="${ans%/}"
-    fi
-    ans="$(prompt "指定二进制路径（留空=按源策略探测）" "")"
-    if [ -n "$ans" ]; then SRC="$ans"; fi
+    # DEV-377：源策略固定 auto（先远程、版本不更高或不可达时用脚本目录的本地包），向导不再询问。
+    SOURCE_MODE="auto"
+    ans="$(prompt "安装目录" "$INSTALL_DIR")"
+    if [ -n "$ans" ]; then INSTALL_DIR="$ans"; fi
+    MODE="$(choose "运行形态" "server" "服务端:server" "矿场端:farm")"
   fi
 
-  echo "配置: 操作=$MODE 权限=system 源=$SOURCE_MODE 二进制=${SRC:-自动探测}" >&2
+  echo "配置: 操作=$act 权限=system 源=$SOURCE_MODE 目录=$INSTALL_DIR 形态=$MODE 二进制=${SRC:-自动探测}" >&2
   if ! confirm "按以上配置继续" "y"; then
     echo "已取消" >&2
     exit 0
@@ -204,6 +205,28 @@ agent_unload() {
   launchctl bootout system "$plist" 2>/dev/null || launchctl unload -w "$plist" 2>/dev/null || true
 }
 
+# DEV-393：卸载后不允许服务还留在 launchd 里。bootout/unload 可能失败，等最多 10s 仍未卸载就报错。
+agent_wait_unloaded() {
+  local label="$1" i=0
+  while launchctl print "system/$label" >/dev/null 2>&1; do
+    i=$((i + 1))
+    [ "$i" -ge 40 ] && return 1
+    sleep 0.25
+  done
+  return 0
+}
+
+# 兜底只结束安装目录这一份 exe，避免误杀手工启动的同名程序。
+agent_kill_residual() {
+  local exe="$INSTALL_DIR/mhminer" pid cmd
+  for pid in $(pgrep -x mhminer 2>/dev/null || true); do
+    cmd="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+    case "$cmd" in
+      "$exe"|"$exe "*) kill "$pid" 2>/dev/null || true ;;
+    esac
+  done
+}
+
 # bootstrap 面向当前权限域；旧系统回退到 load -w，两者都失败才由 die 返回非零。
 # -w 会使旧式 load/unload 持久化启用状态，而不仅是本次登录会话的临时加载。
 agent_load() {
@@ -212,20 +235,44 @@ agent_load() {
     || die "launchctl 加载失败: $label"
 }
 
+# DEV-394：版本不更高而跳过二进制替换时也要确认 LaunchDaemon；install/update 正常路径复用。
+ensure_launchd() {
+  local mode="$1" label plist args=""
+  if [ "$mode" = "farm" ]; then
+    label="$LABEL_FARM"; plist="$AGENT_FARM"; args=$'\n        <string>-c</string>'
+  else
+    label="$LABEL_SERVER"; plist="$AGENT_SERVER"
+  fi
+  mkdir -p "$AGENT_DIR"
+  write_plist "$plist" "$label" "$INSTALL_DIR/mhminer" "$INSTALL_DIR" "$args"
+  # 先卸载再加载，避免 bootstrap 对已加载 label 报 already loaded；健康检查失败则由 agent_load 报红。
+  agent_unload "$plist" "$label"
+  agent_load "$plist" "$label"
+  ok "开机自启: 已确认 LaunchDaemon $label 已加载"
+}
+
 do_uninstall() {
   info "卸载 mhminer (服务端 + 矿场端 LaunchDaemon)..."
   # 先尝试停止两种形态，避免删除 plist 后仍有进程继续写共享数据目录。
-  # agent_unload 会吞掉停止错误，因此下一步不保证旧进程已经真正退出。
   agent_unload "$AGENT_SERVER" "$LABEL_SERVER"
   agent_unload "$AGENT_FARM" "$LABEL_FARM"
-  # 删除两个用户 plist；不存在时 rm -f 仍成功，保留重复卸载的幂等性。
+  # DEV-393：unload 失败或进程仍存活时，按安装目录 exe 路径兜底结束。
+  agent_kill_residual
+  stale=0
+  agent_wait_unloaded "$LABEL_SERVER" || stale=1
+  agent_wait_unloaded "$LABEL_FARM" || stale=1
+  # 删除两个 plist；不存在时 rm -f 仍成功，保留重复卸载的幂等性。
   rm -f "$AGENT_SERVER" "$AGENT_FARM"
-  ok "$AGENT_DOMAIN plist 已移除"
+  ok "后台已停止、开机自启已取消，$AGENT_DOMAIN plist 已移除"
   # 与其它平台不同，这里不保留数据库、配置或日志，也不要求二次确认。
   # 删除前没有备份；若安装目录是符号链接，rm -rf 处理的是链接本身而非链接目标。
   if [ -d "$INSTALL_DIR" ]; then
     rm -rf "$INSTALL_DIR"
     ok "已删除 $INSTALL_DIR（含数据与日志，卸载即销毁 — Go 六十六立法）"
+  fi
+  if [ "$stale" -ne 0 ]; then
+    echo "警告: LaunchDaemon 仍加载或进程仍在运行，请手工检查" >&2
+    exit 1
   fi
 }
 
@@ -355,7 +402,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# 生成用户 LaunchDaemon 的 XML 配置；EOF 未加引号，路径和 args 会在写入时展开。
+# 生成系统级 LaunchDaemon 的 XML 配置；EOF 未加引号，路径和 args 会在写入时展开。
+# DEV-386：ProgramArguments 不传 -data —— 程序默认即为 exe 同目录的 mhdata，三端统一。
 write_plist() {
   local plist="$1" label="$2" exe="$3" workdir="$4" args="$5"
   # 普通重定向覆盖旧 plist；失败时可能留下半文件，且没有安装前备份。
@@ -367,9 +415,7 @@ write_plist() {
     <key>Label</key><string>$label</string>
     <key>ProgramArguments</key>
     <array>
-        <string>$exe</string>
-        <string>-data</string>
-        <string>$workdir/mhdata</string>$args
+        <string>$exe</string>$args
     </array>
     <key>WorkingDirectory</key><string>$workdir</string>
     <key>RunAtLoad</key><true/>
@@ -388,6 +434,8 @@ do_install() {
   info "权限: $EFFECTIVE_SCOPE / 目录: $INSTALL_DIR"
   local mode="$1"
   local CHOSEN="" CHOSEN_VER="" CHOSEN_SOURCE="" VERIFY="未校验哈希（本地文件）"
+  local INSTALLED_EXE="$INSTALL_DIR/mhminer"
+  local INSTALLED_VER="$(installed_version "$INSTALLED_EXE")"
 
   if [ -n "$SRC" ]; then
     [ -f "$SRC" ] || die "找不到指定的二进制: $SRC"
@@ -423,6 +471,21 @@ do_install() {
       fi
     fi
 
+    # DEV-378：三方预检——候选版本（远程/脚本目录取最高）不高于已安装版本时直接退出，
+    # 此时尚未下载任何二进制，避免“下载完才发现版本相同”。
+    local candidate_ver="$CHOSEN_VER"
+    if [ -n "$remote_name" ] && { [ -z "$CHOSEN" ] || version_gt "$remote_ver" "$CHOSEN_VER"; }; then
+      candidate_ver="$remote_ver"
+    fi
+    info "已安装版本:   $INSTALLED_VER  ($INSTALLED_EXE)"
+    info "脚本目录版本: ${CHOSEN_VER:-无}  ($SCRIPT_DIR)"
+    info "远程版本:     ${remote_ver:-不可用}  ($BASE/manifest.json)"
+    if [ -n "$candidate_ver" ] && ! version_gt "$candidate_ver" "$INSTALLED_VER"; then
+      echo "当前版本不低于候选版本（$INSTALLED_VER >= $candidate_ver），跳过二进制替换（未下载二进制）"
+      ensure_launchd "$mode"
+      exit 0
+    fi
+
     if [ -n "$remote_name" ] && { [ -z "$CHOSEN" ] || version_gt "$remote_ver" "$CHOSEN_VER"; }; then
       local remote_ok=1 remote_got=""
       if ! download_asset "$remote_name" "$TMP_ASSET"; then
@@ -449,12 +512,11 @@ do_install() {
   info "安装源: $CHOSEN_SOURCE"
   info "版本:   $CHOSEN_VER"
   info "校验:   $VERIFY"
-  INSTALLED_EXE="$INSTALL_DIR/mhminer"
-  INSTALLED_VER="$(installed_version "$INSTALLED_EXE")"
-  echo "已安装版本: $INSTALLED_VER"
+  # DEV-378：三方预检已在下载前完成；此处保留兜底，正常路径不会触发。
   if ! version_gt "$CHOSEN_VER" "$INSTALLED_VER"; then
-    echo "当前版本不低于候选版本（$INSTALLED_VER >= $CHOSEN_VER），跳过安装"
-      exit 0
+    echo "当前版本不低于候选版本（$INSTALLED_VER >= $CHOSEN_VER），跳过二进制替换（未下载二进制）"
+    ensure_launchd "$mode"
+    exit 0
   fi
   echo "决策:      候选版本更高，可继续"
 
@@ -475,10 +537,10 @@ do_install() {
   fi
 
   # farm 选择独立 label/plist，并准备 -c 启动参数片段；server 不追加形态参数。
-  # args 使用双引号，因此其中的 \n 是字面反斜杠加 n，不会由 Bash 自动转换成真实换行。
+  # DEV-402：args 用 ANSI-C 引号生成真实换行，避免字面 \n 混进 plist 的数组文本。
   local label plist args=""
   if [ "$mode" = "farm" ]; then
-    label="$LABEL_FARM"; plist="$AGENT_FARM"; args="\n        <string>-c</string>"
+    label="$LABEL_FARM"; plist="$AGENT_FARM"; args=$'\n        <string>-c</string>'
   else
     label="$LABEL_SERVER"; plist="$AGENT_SERVER"
   fi
@@ -495,12 +557,8 @@ do_install() {
   install -m 755 "$CHOSEN" "$INSTALL_DIR/mhminer"
   ok "二进制就位"
 
-  # 先写 plist 并做语法校验，成功后才加载；任一步失败都会留下已部署的新二进制和可能的 plist。
-  info "写入 LaunchDaemon ($label)..."
-  write_plist "$plist" "$label" "$INSTALL_DIR/mhminer" "$INSTALL_DIR" "$args"
-  # bootstrap/load 成功只表示 launchd 接受任务，不等待应用端口就绪，也不验证后台可访问。
-  agent_load "$plist" "$label"
-  ok "LaunchDaemon 已加载"
+  # 写 plist + 加载统一走 ensure_launchd，版本跳过分支也复用它。
+  ensure_launchd "$mode"
 
   # 仅打印人工排查命令，不自动读取状态或日志，也不输出任何账号信息。
   echo
