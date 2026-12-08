@@ -35,7 +35,8 @@
 # 幂等性：重复安装覆盖同名文件并重新加载；重复卸载可安全删除不存在的文件。
 # 安全边界：远程包按 manifest 的 sha256 校验（不匹配绝不安装）并查 Mach-O 魔数；
 #   本地文件若无同目录清单则提示未校验哈希。不校验开发者签名或公证。
-# 卸载差异：uninstall 会 rm -rf 整个安装目录，包含数据库与日志；与 Linux/Windows 保留数据的策略不同。
+# DEV-413：卸载策略与 Linux/Windows 统一 —— 只删 LaunchDaemon plist，保留安装目录、
+#   二进制、数据库与日志（卸载程序不等于销毁配置与凭据）。
 set -euo pipefail
 
 # DEV-371：无参数且连接终端才进入向导；脚本化调用保持静默默认值。
@@ -152,6 +153,32 @@ confirm() {
   [ "$ans" = "yes" ]
 }
 
+# DEV-413：对齐 Windows —— 卸载时从已装 LaunchDaemon 反推安装目录。
+# 优先取 ProgramArguments[0]（exe 路径）的父目录；取不到则用 WorkingDirectory。
+# 只读已装服务定义，不改任何文件；没装过则返回空串，向导保留默认目录。
+installed_exe_dir() {
+  local plist="" exe="" workdir=""
+  for plist in "$AGENT_SERVER" "$AGENT_FARM"; do
+    [ -f "$plist" ] || continue
+    if command -v plutil >/dev/null 2>&1; then
+      exe="$(plutil -extract ProgramArguments.0 raw -o - "$plist" 2>/dev/null || true)"
+      workdir="$(plutil -extract WorkingDirectory raw -o - "$plist" 2>/dev/null || true)"
+    fi
+    if [ -z "$exe" ]; then
+      exe="$(sed -n 's/.*<string>\(.*\/mhminer\)<\/string>.*/\1/p' "$plist" 2>/dev/null | head -1)"
+    fi
+    if [ -n "$exe" ] && [ -d "$(dirname "$exe")" ]; then
+      dirname "$exe"
+      return 0
+    fi
+    if [ -n "$workdir" ] && [ -d "$workdir" ]; then
+      printf '%s\n' "$workdir"
+      return 0
+    fi
+  done
+  return 0
+}
+
 run_wizard() {
   local act ans
   echo "== mhminer macOS 安装向导（仅 system 权限，需 root）== " >&2
@@ -164,10 +191,21 @@ run_wizard() {
     SOURCE_MODE="auto"
     ans="$(prompt "安装目录" "$INSTALL_DIR")"
     if [ -n "$ans" ]; then INSTALL_DIR="$ans"; fi
-    MODE="$(choose "运行形态" "server" "服务端:server" "矿场端:farm")"
+    # DEV-413：对齐 Windows —— 运行形态只在 install 时问；更新保留现有形态，不重复询问。
+    # 取值仍用 macOS 内部约定的 farm（等价 Windows/Linux 的 client），仅显示文案对齐。
+    if [ "$act" = "install" ]; then
+      MODE="$(choose "运行形态" "server" "服务端:server" "矿场端:farm")"
+    fi
   fi
 
-  echo "配置: 操作=$act 权限=system 源=$SOURCE_MODE 目录=$INSTALL_DIR 形态=$MODE 二进制=${SRC:-自动探测}" >&2
+  # DEV-413：对齐 Windows —— 卸载时从已装 LaunchDaemon 的 exe 路径反推安装目录。
+  if [ "$act" = "uninstall" ]; then
+    local detected
+    detected="$(installed_exe_dir 2>/dev/null || true)"
+    if [ -n "$detected" ]; then INSTALL_DIR="$detected"; fi
+  fi
+
+  echo "配置: 操作=$act 权限=system 源=$SOURCE_MODE 目录=$INSTALL_DIR 形态=$MODE" >&2
   if ! confirm "按以上配置继续" "y"; then
     echo "已取消" >&2
     exit 0
@@ -264,11 +302,10 @@ do_uninstall() {
   # 删除两个 plist；不存在时 rm -f 仍成功，保留重复卸载的幂等性。
   rm -f "$AGENT_SERVER" "$AGENT_FARM"
   ok "后台已停止、开机自启已取消，$AGENT_DOMAIN plist 已移除"
-  # 与其它平台不同，这里不保留数据库、配置或日志，也不要求二次确认。
-  # 删除前没有备份；若安装目录是符号链接，rm -rf 处理的是链接本身而非链接目标。
+  # DEV-413：对齐 Windows/Linux —— 只删服务定义，保留安装目录、二进制、数据库与日志。
+  # 卸载程序不等于销毁配置与凭据；需要彻底清理时由用户手工处理目录。
   if [ -d "$INSTALL_DIR" ]; then
-    rm -rf "$INSTALL_DIR"
-    ok "已删除 $INSTALL_DIR（含数据与日志，卸载即销毁 — Go 六十六立法）"
+    ok "已保留 $INSTALL_DIR（数据与配置未删除；卸载程序不等于销毁凭据）"
   fi
   if [ "$stale" -ne 0 ]; then
     echo "警告: LaunchDaemon 仍加载或进程仍在运行，请手工检查" >&2

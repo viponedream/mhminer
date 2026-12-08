@@ -171,13 +171,8 @@ function Run-Wizard {
         $script:SourceMode = "auto"
     } else {
         $script:Scope = "system"
-        $script:SourceMode = Choose-Prompt "安装源策略" "auto" @("auto", "local", "remote") @("自动", "本地", "远程")
-        if ($SourceMode -ne "local") {
-            $script:Base = Read-Prompt "发布源基址" $baseUrl
-            $script:baseUrl = $Base.TrimEnd("/")
-        }
-        $ans = Read-Prompt "指定二进制路径（留空=按源策略探测）" ""
-        if ($ans) { $script:Source = $ans }
+        # DEV-377：源策略固定 auto（先远程、版本不更高或不可达时用脚本目录的本地包），向导不再询问。
+        $script:SourceMode = "auto"
 
         $defDir = $InstallDir
         if (-not $defDir) { $defDir = "C:\mhminer" }
@@ -245,6 +240,84 @@ function RemoveFirewall {
     }
 }
 
+# DEV-393：卸载必须先停后台并取消开机自启，再删任务定义。
+# 只处理安装目录下这一份 exe，避免误杀用户手工启动的同名程序。
+function Get-MhminerProcesses {
+    $target = [System.IO.Path]::GetFullPath($exe)
+    $found = @()
+    try {
+        $found = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'mhminer.exe'" -ErrorAction Stop |
+            Where-Object {
+                $_.ExecutablePath -and
+                ([System.IO.Path]::GetFullPath($_.ExecutablePath) -ieq $target)
+            })
+    } catch {
+        $found = @(Get-Process -Name "mhminer" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -and ([System.IO.Path]::GetFullPath($_.Path) -ieq $target) })
+    }
+    return $found
+}
+
+# DEV-394：install/update 都要确认自启健康；版本不更高而跳过二进制替换时也要调用。
+# 检查任务是否存在、是否启用、动作是否指向本安装目录 exe、是否带触发器；不满足就按本脚本口径重建。
+function Ensure-MhminerTask {
+    $cur = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    $healthy = $false
+    if ($cur) {
+        $exeOk = ($cur.Actions.Count -gt 0 -and $cur.Actions[0].Execute -and
+            ([System.IO.Path]::GetFullPath($cur.Actions[0].Execute) -ieq [System.IO.Path]::GetFullPath($exe)))
+        $enabled = ($cur.State -ne "Disabled")
+        $triggerOk = ($cur.Triggers.Count -gt 0)
+        # DEV-401：形态也要核对，避免从 client 切回 server 时沿用旧任务的 -c。
+        $wantArgs = if ($Mode -eq "client") { "-c" } else { "" }
+        $argsNow = if ($cur.Actions.Count -gt 0) { [string]$cur.Actions[0].Arguments } else { "" }
+        $argOk = ($argsNow.Trim() -eq $wantArgs)
+        $healthy = $exeOk -and $enabled -and $triggerOk -and $argOk
+    }
+    if ($healthy) {
+        Enable-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null
+        Write-Host "开机自启: 已就位（$TaskName，SYSTEM 开机触发）"
+        return
+    }
+
+    # DEV-401：New-ScheduledTaskAction 的 -Argument 拒绝空串；服务端形态必须整个省略。
+    if ($Mode -eq "client") {
+        $actionObj = New-ScheduledTaskAction -Execute $exe -Argument "-c" -WorkingDirectory $InstallDir
+    } else {
+        $actionObj = New-ScheduledTaskAction -Execute $exe -WorkingDirectory $InstallDir
+    }
+    $trigger = New-ScheduledTaskTrigger -AtStartup
+    $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet `
+        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
+        -ExecutionTimeLimit ([TimeSpan]::Zero)
+    Register-ScheduledTask -TaskName $TaskName -Action $actionObj -Trigger $trigger -Principal $principal `
+        -Settings $settings -Description "mhminer 矿池代理" -Force | Out-Null
+    Write-Host "已检查并恢复开机自启: $TaskName（SYSTEM，开机启动，形态=$Mode）"
+}
+
+function Stop-MhminerTaskAndProcesses {
+    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($task) {
+        # 先禁触发器，防止 Stop 之后又被任务计划重新拉起。
+        Disable-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null
+        Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        for ($i = 0; $i -lt 40; $i++) {
+            $cur = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+            if (-not $cur -or $cur.State -ne "Running") { break }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+    # 任务状态不是 Running 不代表子进程一定退出，按 exe 绝对路径兜底。
+    foreach ($p in @(Get-MhminerProcesses)) {
+        $pidValue = if ($p.PSObject.Properties.Match("ProcessId").Count -gt 0) { $p.ProcessId } else { $p.Id }
+        Stop-Process -Id $pidValue -Force -ErrorAction SilentlyContinue
+    }
+    Start-Sleep -Milliseconds 500
+    return @(Get-MhminerProcesses).Count
+}
+
 # DEV-365：版本拆解与比较（vX.Y.Z-<12位戳>）。缺戳/异常戳按 0，比较按四段整数逐项进行。
 function Get-VersionFromName([string]$name) {
     $v = [pscustomobject]@{ Major = 0; Minor = 0; Patch = 0; Stamp = [int64]0; Text = "v0.0.0-0" }
@@ -280,9 +353,27 @@ function Test-VersionGt($a, $b) {
     return $false
 }
 
+# DEV-380：install 前检测本机已有安装，防止重复运行或覆盖另一种权限形态。
+# 判据：存在同名计划任务即视为已安装；仅有 exe 残留（任务已删）时允许修复式重装。
+# 更新走 -Action update，重装走 -Action uninstall 后 install；本检查在源解析和下载之前。
+function Assert-NotAlreadyInstalled {
+    if ($Action -ne "install" -or -not $task) { return }
+
+    $existingExe = ""
+    if ($task.Actions.Count -gt 0) { $existingExe = [string]$task.Actions[0].Execute }
+    $taskUser = if ($task.Principal) { [string]$task.Principal.UserId } else { "" }
+    $installedScope = if ($taskUser -eq "SYSTEM" -or $taskUser -eq "S-1-5-18") { "system" } else { "user" }
+    $installedVer = if ($existingExe) { Get-InstalledVersion $existingExe } else { Get-VersionFromName "" }
+
+    if ($installedScope -ne $effectiveScope) {
+        Fail "检测到已安装 $installedScope 形态（$existingExe，版本 $($installedVer.Text)）；本脚本为 $effectiveScope 形态，为防止重复安装已退出。请用对应脚本维护，或先卸载（-Action uninstall）"
+    }
+    Fail "检测到已安装任务 $TaskName（$existingExe，版本 $($installedVer.Text)）；为防止重复运行已退出。更新请用 -Action update，重装请先 -Action uninstall"
+}
+
 # 按 SourceMode 选出最终二进制；返回 Path/Version/SourceText/Verify/Temp。
 function Resolve-Source {
-    param([string]$mode, [string]$url, [string]$explicit)
+    param([string]$mode, [string]$url, [string]$explicit, $installedVer)
 
     if ($explicit) {
         if (-not (Test-Path -LiteralPath $explicit -PathType Leaf)) { Fail "找不到指定的可执行文件: $explicit" }
@@ -326,6 +417,18 @@ function Resolve-Source {
         } catch {
             Write-Host "提示: 远程清单不可用（$url/manifest.json），改用本地安装源" -ForegroundColor Yellow
         }
+    }
+
+    # DEV-378：三方预检——候选版本（远程/脚本目录取最高）不高于已安装版本时直接退出，
+    # 此时尚未下载任何二进制，避免“下载完才发现版本相同”。
+    Write-Host "已安装版本:   $($installedVer.Text)  ($exe)"
+    Write-Host "脚本目录版本: $($localVer.Text)  ($PSScriptRoot)"
+    if ($remote) { Write-Host "远程版本:     $($remote.Version.Text)  ($url/manifest.json)" }
+    else { Write-Host "远程版本:     不可用  ($url/manifest.json)" }
+    $candidate = if ($remote -and (-not $localBest -or (Test-VersionGt $remote.Version $localVer))) { $remote.Version } else { $localVer }
+    if ($candidate -and -not (Test-VersionGt $candidate $installedVer)) {
+        Write-Host "当前版本不低于候选版本（$($installedVer.Text) >= $($candidate.Text)），跳过 $Action（未下载二进制）" -ForegroundColor Yellow
+        return $null
     }
 
     # 3) 决策：远程更新（或无本地）→ 下载校验；相同/不可达/本地更新 → 用本地。
@@ -374,25 +477,28 @@ if ($DryRun -and $Action -eq "uninstall") {
     Write-Host "动作:    uninstall"
     Write-Host "安装权限: $effectiveScope"
     Write-Host "程序目录: $InstallDir"
-    Write-Host "dry-run: 将移除计划任务 $TaskName 与防火墙规则（保留 $InstallDir 及其中数据）"
+    Write-Host "dry-run: 将停止后台、取消开机自启并移除计划任务 $TaskName 与防火墙规则（保留 $InstallDir 及其中数据）"
     exit 0
 }
 if ($DryRun) {
-    $resolved = Resolve-Source $SourceMode $baseUrl $Source
+    Assert-NotAlreadyInstalled
+    $installedVer = Get-InstalledVersion $exe
+    $resolved = Resolve-Source $SourceMode $baseUrl $Source $installedVer
+    if (-not $resolved) {
+        Write-Host "dry-run: 版本不更高，跳过二进制替换；正式执行仍会检查/恢复开机自启"
+        exit 0
+    }
     Write-Host "动作:    $Action"
     Write-Host "安装权限: $effectiveScope"
     Write-Host "程序目录: $InstallDir"
-    Write-Host "数据文件: $db"
     Write-Host "安装源:  $($resolved.SourceText)"
     Write-Host "版本:    $($resolved.Version.Text)"
     Write-Host "文件:    $($resolved.Path)"
     Write-Host "校验:    $($resolved.Verify)"
-    $installedVer = Get-InstalledVersion $exe
-    Write-Host "已安装版本: $($installedVer.Text)"
     if (Test-VersionGt $resolved.Version $installedVer) {
         Write-Host "决策:      候选版本更高，可继续"
     } else {
-        Write-Host "决策:      当前版本不低于候选版本，将跳过"
+        Write-Host "决策:      当前版本不低于候选版本，跳过二进制替换，但仍会检查/恢复开机自启"
     }
     if ($resolved.Temp) { Remove-Item -LiteralPath $resolved.Temp -Force -ErrorAction SilentlyContinue }
     Write-Host "dry-run: 仅解析安装源，未安装、未注册任务、未改防火墙"
@@ -400,20 +506,24 @@ if ($DryRun) {
 }
 
 if ($Action -eq "uninstall") {
+    # DEV-393：先禁自启 + 停任务 + 兜底结束残留进程，确认后再删任务定义。
+    $remaining = Stop-MhminerTaskAndProcesses
     if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
-        # 停止失败被静默忽略，随后仍删除任务定义；不等候任务状态，也不保证子进程已经全部退出。
-        Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
         # -Confirm:$false 跳过交互确认；任务定义删除后没有自动恢复旧任务的步骤。
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
-        Write-Host "已移除计划任务 $TaskName"
+        Write-Host "后台已停止、开机自启已取消，计划任务 $TaskName 已移除"
     } else {
-        Write-Host "计划任务 $TaskName 不存在，跳过"
+        Write-Host "计划任务 $TaskName 不存在，跳过（残留进程已按程序路径清理）"
     }
     # 无论任务先前是否存在都尝试清理两条固定规则；规则删除错误被重定向丢弃。
     RemoveFirewall
     Write-Host "防火墙规则: 已移除"
     # 故意**不删**程序目录与数据库：卸载程序不等于销毁配置与凭据。
     Write-Host "已保留 $InstallDir（含数据文件 $db，如需删除请手动处理）"
+    if ($remaining -gt 0) {
+        Write-Host "警告: 仍有 $remaining 个 $exe 进程未退出，请手工确认" -ForegroundColor Yellow
+        exit 1
+    }
     exit 0
 }
 
@@ -429,15 +539,27 @@ if ($Action -eq "update" -and $task.Actions.Count -gt 0) {
 }
 
 # DEV-365：解析最终来源；远程下载包落在临时文件，复制后回收。
-$resolved = Resolve-Source $SourceMode $baseUrl $Source
+Assert-NotAlreadyInstalled
+$installedVer = Get-InstalledVersion $exe
+$resolved = Resolve-Source $SourceMode $baseUrl $Source $installedVer
+if (-not $resolved) {
+    # DEV-394：Resolve-Source 返回 null 只发生在“版本不更高、零下载”分支；仍要恢复自启。
+    if ($Action -eq "install") { EnsureFirewall }
+    Ensure-MhminerTask
+    Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    exit 0
+}
 Write-Host "动作:    $Action"
 Write-Host "安装源:  $($resolved.SourceText)"
 Write-Host "版本:    $($resolved.Version.Text)"
 Write-Host "校验:    $($resolved.Verify)"
-$installedVer = Get-InstalledVersion $exe
-Write-Host "已安装版本: $($installedVer.Text)"
+# DEV-378：三方预检已在 Resolve-Source 中完成；此处保留兜底，正常路径不会触发。
 if (-not (Test-VersionGt $resolved.Version $installedVer)) {
-    Write-Host "当前版本不低于候选版本（$($installedVer.Text) >= $($resolved.Version.Text)），跳过 $Action" -ForegroundColor Yellow
+    Write-Host "当前版本不低于候选版本（$($installedVer.Text) >= $($resolved.Version.Text)），跳过二进制替换" -ForegroundColor Yellow
+    # DEV-394：卸载只删任务、保留二进制；版本相同也要把自启补回来。
+    if ($Action -eq "install") { EnsureFirewall }
+    Ensure-MhminerTask
+    Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     if ($resolved.Temp) { Remove-Item -LiteralPath $resolved.Temp -Force -ErrorAction SilentlyContinue }
     exit 0
 }
@@ -464,31 +586,15 @@ try {
 if ($resolved.Temp) { Remove-Item -LiteralPath $resolved.Temp -Force -ErrorAction SilentlyContinue }
 Write-Host "已$(if ($Action -eq 'update') {'更新'} else {'安装'}): $exe"
 
-# 3) 防火墙与任务注册只在 install 做；update 保留已就位的规则与任务定义，避免规则空窗。
+# 3) 防火墙只在 install 做；任务定义在 install/update 都自检，避免卸载后重装因版本相同漏掉自启。
 if ($Action -eq "install") {
     EnsureFirewall
-    # 任务动作只传 -data 和可选 -c；不指定 HTTP 端口，实际监听配置以数据库/程序默认为准。
-    $modeArgs = if ($Mode -eq "client") { " -c" } else { "" }
-    # 数据库路径用双引号包围，允许其中包含空格；WorkingDirectory 使用安装目录。
-    $actionObj = New-ScheduledTaskAction -Execute $exe -Argument "-data `"$db`"$modeArgs" -WorkingDirectory $InstallDir
-    # SYSTEM + 开机触发，不依赖交互登录；StartWhenAvailable 补偿错过的开机启动。
-    $trigger = New-ScheduledTaskTrigger -AtStartup
-    $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
-    # 电池模式下仍运行/不停止；失败最多每分钟重启三次，ExecutionTimeLimit=0 表示不设置运行时限。
-    $settings = New-ScheduledTaskSettingsSet `
-        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-        -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
-        -ExecutionTimeLimit ([TimeSpan]::Zero)
-    # -Force 覆盖同名任务的旧定义；注册成功前，旧任务已在复制阶段被停止，因此失败时不会自动恢复旧服务。
-    Register-ScheduledTask -TaskName $TaskName -Action $actionObj -Trigger $trigger -Principal $principal `
-        -Settings $settings -Description "mhminer 矿池代理" -Force | Out-Null
-    $scopeLabel = "SYSTEM，开机启动"
-    Write-Host "已注册计划任务: $TaskName（$scopeLabel，形态=$Mode）"
 } else {
-    Write-Host "已保留现有计划任务与防火墙规则（update 只替换二进制）"
+    Write-Host "已保留现有防火墙规则（update 只替换二进制）"
 }
+Ensure-MhminerTask
 
-# 注册/替换后立即启动，不必等待下次开机；固定等待两秒只用于粗略观察，不检测任务状态或端口就绪。
+# 注册/确认后立即启动，不必等待下次开机；固定等待两秒只用于粗略观察，不检测任务状态或端口就绪。
 Start-ScheduledTask -TaskName $TaskName
 Start-Sleep -Seconds 2
 
@@ -496,7 +602,7 @@ Start-Sleep -Seconds 2
 # 所有命令都只是输出给操作者，脚本不会自动读取账号、探测 Web 端口或验证任务确实保持运行。
 Write-Host ""
 Write-Host "完成。后台地址: http://127.0.0.1:<web_port>/  （默认 8888，以设置页为准）"
-Write-Host "查看账号口令: & `"$exe`" -show-credentials -data `"$db`""
+Write-Host "查看账号口令: & `"$exe`" -show-credentials"
 Write-Host "查看运行状态: Get-ScheduledTask -TaskName $TaskName | Get-ScheduledTaskInfo"
 Write-Host "卸载:         powershell -File scripts\install-windows.ps1 -Action uninstall"
 if ($Mode -eq "client") {

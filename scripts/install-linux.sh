@@ -150,6 +150,19 @@ confirm() {
   [ "$ans" = "yes" ]
 }
 
+# DEV-413：对齐 Windows —— 卸载时从已装 systemd unit 反推安装目录。
+# 只读 unit 的 ExecStart（形如 ExecStart=/path/mhminer [-c]），取其 exe 父目录；
+# 没装过则返回空串，向导保留默认目录。不修改任何文件。
+installed_exe_dir() {
+  local unit="$UNIT_DIR/$UNIT" exe=""
+  [ -f "$unit" ] || return 0
+  exe="$(sed -n 's/^[[:space:]]*ExecStart=\([^[:space:]]*\).*/\1/p' "$unit" 2>/dev/null | head -1)"
+  if [ -n "$exe" ] && [ -d "$(dirname "$exe")" ]; then
+    dirname "$exe"
+  fi
+  return 0
+}
+
 run_wizard() {
   local act def_dir ans
   echo "== mhminer 安装向导（仅 system 权限，需 root）== " >&2
@@ -166,7 +179,17 @@ run_wizard() {
     def_dir="/root/mhminer"
     ans="$(prompt "安装目录" "$def_dir")"
     if [ -n "$ans" ]; then DIR="$ans"; DATA="$ans/mhdata"; DIR_SET=1; fi
-    MODE="$(choose "运行形态" "server" "服务端:server" "矿场端:client")"
+    # DEV-413：对齐 Windows —— 运行形态只在 install 时问；更新保留现有形态，不重复询问。
+    if [ "$act" = "install" ]; then
+      MODE="$(choose "运行形态" "server" "服务端:server" "矿场端:client")"
+    fi
+  fi
+
+  # DEV-413：对齐 Windows —— 卸载时从已装 systemd unit 的 ExecStart 反推安装目录。
+  if [ "$act" = "uninstall" ]; then
+    local detected
+    detected="$(installed_exe_dir 2>/dev/null || true)"
+    if [ -n "$detected" ]; then DIR="$detected"; DATA="$detected/mhdata"; DIR_SET=1; fi
   fi
 
   echo "配置: 操作=$act 权限=system 源=$SOURCE_MODE 目录=$DIR 形态=$MODE" >&2
