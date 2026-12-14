@@ -21,7 +21,7 @@
 共登记 57 项：55 个真实币种，外加 RELAY / MHS 两个专用通道标识（RELAY 表示纯转发、不抽水；MHS 表示加密隧道，用于本地矿场端）。
 算法共 20 项登记值：19 种真实算法（SHA-256、Scrypt、KHeavyHash、X11、Equihash、EthHash / EtcHash、Octopus、KawPoW、RandomX、Blake3、BeamHash、Dynex、Verthash、FishHash、PearlHash、FiroPoW、Poseidon2、nebhash）外加 1 个转发通道伪算法。
 
-`btc` `bch` `bsv` `fb` `xec` `dgb` `nmc` `ppc` `ela` `maza` `sys` `ltc` `doge` `kyp` `kmd` `gael` `dash` `kas` `kls` `etc` `ethw` `xmr` `zeph` `qrl` `rvn` `cfx` `alph` `ckb` `ergo` `nexa` `zec` `prl` `firo` `flux` `dcr` `neox` `xna` `beam` `dnx` `vtc` `abel` `xel` `iron` `cas` `btgs` `fix` `qtc` `nito` `quai_sha256` `quai_scrypt` `quai_kawpow` `krgn_x11` `krgn_equihash` `krgn_kawpow` `neb`
+`btc` `bch` `zec` `ltc` `qtc`  `prl` `dash` `kas` `kls` `etc` `ethw` `xmr` `zeph` `qrl` `rvn` `cfx` `alph` `ckb` `ergo` `nexa`  `firo` `flux` `dcr` `neox` `xna` `xel` `iron`  `nito` `quai_sha256` `quai_scrypt` `quai_kawpow` `krgn_x11` `krgn_equihash` `krgn_kawpow` `neb`
 
 已知限制（可能随矿池策略变化）：PRL 珍珠币大部分矿池可以正常转发，`pearlhash.xyz` 目前无法转发，请以实测为准。
 
