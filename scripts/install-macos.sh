@@ -1,20 +1,5 @@
 #!/usr/bin/env bash
-# mhminer macOS 安装脚本（仅 LaunchDaemon 系统级开机自启，DEV-375）
-#
-#   - 只支持 root + LaunchDaemon + /Library/mhminer；--scope user 或非 root 运行提示后退出
-#   - auto 一律解析为 system；RunAtLoad + KeepAlive 开机自启并在进程退出后拉起
-#   - 服务端 label minerhome.mhminer，矿场端 minerhome.mhminer-farm（-c 客户端模式）
-#   - 二进制 install -m 755，数据同目录 /Library/mhminer/mhdata
-#   - Mach-O 魔数校验 cffaedfe/cafebabe（与 Go install-macos.sh 同口径：
-#     比 updater.go 的 verifyMagic 多收 fat binary，此处对拍安装脚本而非自更新链）
-#
-# 安装源（DEV-365）：--source auto|local|remote，默认 auto，三平台语义一致。
-#   local  = 只从脚本所在目录取 mhminer-darwin-{universal2,<arch>}-v*；
-#   remote = 只从 manifest 发布源下载，darwin-amd64/arm64 找不到时回退 darwin-universal2；
-#   auto   = 远程不可达 / 版本相同 / 本地更新 → 用本地；远程更新 → 下载远程。
-#   旧的 "第 2 位置参数 = 二进制路径" 与新的 --bin 等价；--base / MHMINER_INSTALL_BASE 覆盖基址。
-#   --dry-run 只解析来源、校验哈希与 Mach-O，不安装、不改 LaunchDaemon。
-# DEV-371：不带参数且 stdin 是终端时进入交互向导；--interactive 强制，--yes 全程用默认值。
+# mhminer macOS 安装 / 更新 / 卸载脚本（LaunchDaemon 系统服务）。
 #
 # 用法:
 #   sudo bash install-macos.sh [server|farm] [二进制路径] [--scope auto|system] [--dir <dir>] [--source auto|local|remote] [--base <url>] [--dry-run]
@@ -23,23 +8,20 @@
 #   bash install-macos.sh --yes                   # 全部默认值，无提示
 #   bash install-macos.sh uninstall
 #
-# 执行前提：macOS 与可用的 launchctl/plutil + root/sudo（仅 system 权限开机自启）；远程源可选 curl 或 wget。
-#   默认 auto 会尝试远程；离线时自动回落到脚本目录内的本地二进制。
-# 输入参数：位置参数 server / farm / uninstall（farm = Windows/Linux 的 client）；
+# 执行前提：macOS 与可用的 launchctl/plutil + root/sudo；远程源可选 curl 或 wget。
+# 输入参数：位置参数 server / farm / uninstall；
 #   可选 --scope auto|system（user 会被拒绝）、--dir <目录>、--bin <文件>、--source、--base、--dry-run、--interactive|-i、--yes|-y、-h|--help。
-# 输出：默认 /Library/mhminer（可用 --dir 覆盖）与 /Library/LaunchDaemons 下的 plist 与 logs。
-# 权限与副作用：只写 /Library 并需 root，覆盖二进制并加载 LaunchDaemon；非 root 或非 system 权限直接提示退出。
-#   RunAtLoad + KeepAlive 会开机自启并在进程退出后反复拉起，卸载前不会自动停止数据写入。
-# 平台差异：固定用 system 域 launchd；兼容 bootstrap/bootout 与旧 load/unload。
-# 失败与回滚：set -e 会在失败处停止，但已经覆盖的二进制、已经写入的 plist 不会自动恢复。
-# 幂等性：重复安装覆盖同名文件并重新加载；重复卸载可安全删除不存在的文件。
-# 安全边界：远程包按 manifest 的 sha256 校验（不匹配绝不安装）并查 Mach-O 魔数；
-#   本地文件若无同目录清单则提示未校验哈希。不校验开发者签名或公证。
-# DEV-413：卸载策略与 Linux/Windows 统一 —— 只删 LaunchDaemon plist，保留安装目录、
-#   二进制、数据库与日志（卸载程序不等于销毁配置与凭据）。
+# 输出：默认 /Library/mhminer（可用 --dir 覆盖）与服务配置、日志目录。
+# 权限与副作用：仅以 root 写入 /Library 并加载系统服务；非 root 或非 system 权限直接退出。
+#   服务会在开机及进程退出后自动拉起。
+# 平台差异：固定使用系统域 launchd，兼容新旧加载命令。
+# 失败与回滚：失败处即停止，已覆盖的文件或已写入的配置不会自动恢复。
+# 幂等性：重复安装覆盖同名文件并重新加载；重复卸载可安全跳过不存在的文件。
+# 安全边界：远程包按清单 sha256 校验并查 Mach-O 魔数，不匹配不安装；本地文件若无同目录清单则提示未校验哈希。不校验签名。
+# 卸载策略：只移除服务定义，保留安装目录、程序、数据与日志。
 set -euo pipefail
 
-# DEV-371：无参数且连接终端才进入向导；脚本化调用保持静默默认值。
+# 默认进入交互向导；--yes 用于自动化。
 HAD_ARGS=$#
 INTERACTIVE=0
 YES=0
@@ -56,7 +38,7 @@ AGENT_FARM="$AGENT_DIR/$LABEL_FARM.plist"
 INSTALL_DIR="/Library/mhminer"
 AGENT_DOMAIN="system"
 
-# DEV-365：双源默认值。基址与 Linux/Windows 安装脚本及 version.rs 同源。
+# 安装源默认值。
 SOURCE_MODE="auto"
 BASE="${MHMINER_INSTALL_BASE:-https://raw.githubusercontent.com/viponedream/mhminer/main/dist}"
 BASE="${BASE%/}"
@@ -72,7 +54,7 @@ info() { echo "[i] $*" >&2; }
 ok()   { echo "[ok] $*" >&2; }
 
 # macOS 自带 bash 3.2：不用关联数组 / mapfile；local 与参数展开均保持该版本可用语法。
-# DEV-371：只有 server/farm/uninstall 才当位置参数，开关不能被首参吞噬。
+# 只有 server/farm/uninstall 才当位置参数，开关不能被首参吞噬。
 MODE="server"
 if [ $# -gt 0 ]; then
   case "$1" in
@@ -91,13 +73,23 @@ while [ $# -gt 0 ]; do
     --dry-run) DRY_RUN=1; shift ;;
     --interactive|-i) INTERACTIVE=1; shift ;;
     --yes|-y) YES=1; shift ;;
-    -h|--help) sed -n '2,34p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
     *) if [ -z "$SRC" ]; then SRC="$1"; shift; else die "未知参数: $1"; fi ;;
   esac
 done
 
 
-# ---- DEV-371：交互向导（bash 3.2 安全） ----
+# ---- 交互向导（默认触发；bash 3.2 安全） ----
+# 输入优先取控制终端，读不到时回退标准输入；--yes 可跳过向导。
+read_answer() {
+  local ans=""
+  if [ -r /dev/tty ]; then
+    IFS= read -r ans < /dev/tty 2>/dev/null || true
+  else
+    IFS= read -r ans 2>/dev/null || true
+  fi
+  printf '%s' "$ans"
+}
 prompt() {
   local label="$1" def="${2:-}" ans=""
   if [ -n "$def" ]; then
@@ -105,7 +97,7 @@ prompt() {
   else
     printf '%s: ' "$label" >&2
   fi
-  IFS= read -r ans || true
+  ans="$(read_answer)"
   if [ -z "$ans" ]; then printf '%s' "$def"; else printf '%s' "$ans"; fi
 }
 
@@ -153,9 +145,7 @@ confirm() {
   [ "$ans" = "yes" ]
 }
 
-# DEV-413：对齐 Windows —— 卸载时从已装 LaunchDaemon 反推安装目录。
-# 优先取 ProgramArguments[0]（exe 路径）的父目录；取不到则用 WorkingDirectory。
-# 只读已装服务定义，不改任何文件；没装过则返回空串，向导保留默认目录。
+# 卸载时从已装服务定义反推安装目录；未安装过则沿用默认目录，不修改任何文件。
 installed_exe_dir() {
   local plist="" exe="" workdir=""
   for plist in "$AGENT_SERVER" "$AGENT_FARM"; do
@@ -187,18 +177,17 @@ run_wizard() {
     MODE="uninstall"
   else
     SCOPE="system"
-    # DEV-377：源策略固定 auto（先远程、版本不更高或不可达时用脚本目录的本地包），向导不再询问。
+    # DEV-377：源策略固定 auto，向导不再询问。
     SOURCE_MODE="auto"
     ans="$(prompt "安装目录" "$INSTALL_DIR")"
     if [ -n "$ans" ]; then INSTALL_DIR="$ans"; fi
-    # DEV-413：对齐 Windows —— 运行形态只在 install 时问；更新保留现有形态，不重复询问。
-    # 取值仍用 macOS 内部约定的 farm（等价 Windows/Linux 的 client），仅显示文案对齐。
+    # 运行形态只在安装时询问，更新时沿用已有形态。
     if [ "$act" = "install" ]; then
       MODE="$(choose "运行形态" "server" "服务端:server" "矿场端:farm")"
     fi
   fi
 
-  # DEV-413：对齐 Windows —— 卸载时从已装 LaunchDaemon 的 exe 路径反推安装目录。
+  # 卸载时从已装服务定义反推安装目录。
   if [ "$act" = "uninstall" ]; then
     local detected
     detected="$(installed_exe_dir 2>/dev/null || true)"
@@ -212,10 +201,9 @@ run_wizard() {
   fi
 }
 
-if [ "$INTERACTIVE" = "1" ] || { [ "$HAD_ARGS" -eq 0 ] && [ -t 0 ] && [ "$YES" -eq 0 ]; }; then
+# 默认进入交互向导；--yes 跳过向导，显式参数保持脚本化调用。
+if [ "$YES" -eq 0 ] && { [ "$INTERACTIVE" = "1" ] || [ "$HAD_ARGS" -eq 0 ]; }; then
   run_wizard
-elif [ "$HAD_ARGS" -eq 0 ] && [ ! -t 0 ]; then
-  info "非交互环境且未给参数，使用默认配置（--interactive 可强制向导）"
 fi
 
 case "$SOURCE_MODE" in
@@ -223,7 +211,7 @@ case "$SOURCE_MODE" in
   *) die "--source 只能是 auto、local 或 remote（收到: $SOURCE_MODE）" ;;
 esac
 
-# DEV-375：仅 system 权限开机自启。user 显式拒绝；auto 固定 system；非 root 拒绝。
+# 仅 system 权限开机自启。user 显式拒绝；auto 固定 system；非 root 拒绝。
 case "$SCOPE" in
   auto|system) ;;
   user) die "仅支持 system 权限开机自启；--scope user（登录自启）已停用" ;;
@@ -236,14 +224,13 @@ fi
 info "安装权限: $EFFECTIVE_SCOPE"
 info "安装目录: $INSTALL_DIR"
 
-# 优先按当前权限 bootout；失败后尝试旧 unload -w。
-# 两层错误都被抑制并以 true 收尾，所以“服务本来不存在”和“停止失败”都不会阻断安装/卸载。
+# 卸载旧服务；服务不存在或停止失败都不阻断安装/卸载。
 agent_unload() {
   local plist="$1" label="$2"
   launchctl bootout system "$plist" 2>/dev/null || launchctl unload -w "$plist" 2>/dev/null || true
 }
 
-# DEV-393：卸载后不允许服务还留在 launchd 里。bootout/unload 可能失败，等最多 10s 仍未卸载就报错。
+# 等待服务完全卸载，最多 10s；超时报错。
 agent_wait_unloaded() {
   local label="$1" i=0
   while launchctl print "system/$label" >/dev/null 2>&1; do
@@ -265,15 +252,14 @@ agent_kill_residual() {
   done
 }
 
-# bootstrap 面向当前权限域；旧系统回退到 load -w，两者都失败才由 die 返回非零。
-# -w 会使旧式 load/unload 持久化启用状态，而不仅是本次登录会话的临时加载。
+# 加载服务；两种加载方式都失败时退出。
 agent_load() {
   local plist="$1" label="$2"
   launchctl bootstrap system "$plist" 2>/dev/null || launchctl load -w "$plist" 2>/dev/null \
     || die "launchctl 加载失败: $label"
 }
 
-# DEV-394：版本不更高而跳过二进制替换时也要确认 LaunchDaemon；install/update 正常路径复用。
+# 版本不更高而跳过二进制替换时也要确认 LaunchDaemon；install/update 正常路径复用。
 ensure_launchd() {
   local mode="$1" label plist args=""
   if [ "$mode" = "farm" ]; then
@@ -294,7 +280,7 @@ do_uninstall() {
   # 先尝试停止两种形态，避免删除 plist 后仍有进程继续写共享数据目录。
   agent_unload "$AGENT_SERVER" "$LABEL_SERVER"
   agent_unload "$AGENT_FARM" "$LABEL_FARM"
-  # DEV-393：unload 失败或进程仍存活时，按安装目录 exe 路径兜底结束。
+  # 卸载失败或进程仍存活时，按安装路径兜底结束。
   agent_kill_residual
   stale=0
   agent_wait_unloaded "$LABEL_SERVER" || stale=1
@@ -302,8 +288,7 @@ do_uninstall() {
   # 删除两个 plist；不存在时 rm -f 仍成功，保留重复卸载的幂等性。
   rm -f "$AGENT_SERVER" "$AGENT_FARM"
   ok "后台已停止、开机自启已取消，$AGENT_DOMAIN plist 已移除"
-  # DEV-413：对齐 Windows/Linux —— 只删服务定义，保留安装目录、二进制、数据库与日志。
-  # 卸载程序不等于销毁配置与凭据；需要彻底清理时由用户手工处理目录。
+  # 只移除服务定义，保留数据与配置；彻底清理需用户自行处理。
   if [ -d "$INSTALL_DIR" ]; then
     ok "已保留 $INSTALL_DIR（数据与配置未删除；卸载程序不等于销毁凭据）"
   fi
@@ -313,7 +298,7 @@ do_uninstall() {
   fi
 }
 
-# ---- DEV-365：版本比较与双源解析（安装脚本需可单文件分发，故各自内联一套） ----
+# ---- 版本比较与双源解析（安装脚本需可单文件分发，故各自内联一套） ----
 
 version_parts() {
   local v="${1#v}" core stamp rest maj min pat
@@ -369,7 +354,7 @@ find_local_bin() {
   printf '%s|%s' "$best" "$best_ver"
 }
 
-# DEV-367：读取已安装/运行中二进制的版本；不可执行或无版本输出时按最低版本处理。
+# 读取已安装/运行中二进制的版本；不可执行或无版本输出时按最低版本处理。
 installed_version() {
   local exe="$1" out tok
   if [ ! -x "$exe" ]; then printf "v0.0.0-0\n"; return 0; fi
@@ -403,7 +388,7 @@ parse_asset() {
   printf '%s|%s|%s' "$name" "$ver" "$sha"
 }
 
-# 先找本机架构键，缺失再用 universal2（与自更新 select_asset 的回退顺序一致）。
+# 先找本机架构键，缺失再用通用包。
 parse_remote_asset() {
   local file="$1"
   parse_asset "$file" "$PLATFORM" || parse_asset "$file" darwin-universal2
@@ -440,7 +425,7 @@ cleanup() {
 trap cleanup EXIT
 
 # 生成系统级 LaunchDaemon 的 XML 配置；EOF 未加引号，路径和 args 会在写入时展开。
-# DEV-386：ProgramArguments 不传 -data —— 程序默认即为 exe 同目录的 mhdata，三端统一。
+# 启动参数只列程序与可选形态开关。
 write_plist() {
   local plist="$1" label="$2" exe="$3" workdir="$4" args="$5"
   # 普通重定向覆盖旧 plist；失败时可能留下半文件，且没有安装前备份。
@@ -508,7 +493,7 @@ do_install() {
       fi
     fi
 
-    # DEV-378：三方预检——候选版本（远程/脚本目录取最高）不高于已安装版本时直接退出，
+    # 三方预检——候选版本（远程/脚本目录取最高）不高于已安装版本时直接退出，
     # 此时尚未下载任何二进制，避免“下载完才发现版本相同”。
     local candidate_ver="$CHOSEN_VER"
     if [ -n "$remote_name" ] && { [ -z "$CHOSEN" ] || version_gt "$remote_ver" "$CHOSEN_VER"; }; then
@@ -549,7 +534,7 @@ do_install() {
   info "安装源: $CHOSEN_SOURCE"
   info "版本:   $CHOSEN_VER"
   info "校验:   $VERIFY"
-  # DEV-378：三方预检已在下载前完成；此处保留兜底，正常路径不会触发。
+  # 三方预检已在下载前完成；此处保留兜底，正常路径不会触发。
   if ! version_gt "$CHOSEN_VER" "$INSTALLED_VER"; then
     echo "当前版本不低于候选版本（$INSTALLED_VER >= $CHOSEN_VER），跳过二进制替换（未下载二进制）"
     ensure_launchd "$mode"
@@ -558,13 +543,12 @@ do_install() {
   echo "决策:      候选版本更高，可继续"
 
 
-  # Mach-O 魔数：cffaedfe（64 位小端）/ cafebabe（通用二进制），与 Go 安装脚本同款。
-  # od 把前四字节转成无空格十六进制；不足四字节或读取失败会进入 default 并拒绝安装。
+  # 校验 Mach-O 魔数；不满足则拒绝安装。
   local magic
   magic=$(head -c 4 "$CHOSEN" | od -An -tx1 | tr -d ' \n')
   case "$magic" in
     cffaedfe|cafebabe) ;;
-    *) die "二进制非 macOS Mach-O (magic: $magic) — darwin 目标请用 cargo build --target x86_64-apple-darwin / aarch64-apple-darwin" ;;
+    *) die "二进制不是有效的 macOS 可执行文件 (magic: $magic)" ;;
   esac
   ok "Mach-O 魔数校验通过 ($magic)"
 
@@ -574,7 +558,7 @@ do_install() {
   fi
 
   # farm 选择独立 label/plist，并准备 -c 启动参数片段；server 不追加形态参数。
-  # DEV-402：args 用 ANSI-C 引号生成真实换行，避免字面 \n 混进 plist 的数组文本。
+  # args 使用真实换行。
   local label plist args=""
   if [ "$mode" = "farm" ]; then
     label="$LABEL_FARM"; plist="$AGENT_FARM"; args=$'\n        <string>-c</string>'
