@@ -1,30 +1,34 @@
 # mhminer
 
-多币种矿池中转代理：矿机连接本机端口，程序连接上游矿池，转发 Stratum 协议并管理矿机会话。带 Web 管理后台，支持 Windows / Linux / macOS 安装为开机自启服务。
+矿工之家多币种矿池中转代理, Web 管理后台，支持 Windows / Linux / macOS 安装为开机自启服务。
 
-## 功能
 
+
+## 功能优势
+
+- **0磨损**：磨损极低, BTC同池抽水0磨损, 其它各币种达到全网抽水软件最低磨损水平。
 - **统一接入**：为不同币种、算法或矿池提供本地端口，矿机只需连接本机。
-- **会话维护**：自动处理矿机接入、难度下发、任务分发与份额回执。
 - **主备池切换**：上游故障时自动切换到备用矿池，矿机无需改配置。
-- **抽水通道**：按比例把份额分配给开发者或合作方通道，比例在后台设置。
 - **Web 管理后台**：端口、币种、矿池、抽水与份额统计都在页面上配置和查看。
 - **开机自启**：安装为系统服务，随机器启动。
 - **配置备份**：整库快照可导出备份、导入迁移。
+- **软件定制**：可定制抽水软件。
+
 
 ## 支持的币种
 
-已登记 54 个币种、覆盖 19 种算法（SHA-256、Scrypt、KHeavyHash、X11、Equihash、EthHash / EtcHash、Octopus、KawPoW、RandomX、Blake3、BeamHash、Dynex、Verthash、FishHash、PearlHash、FiroPoW、Poseidon2 等）：
+已登记 57 个币种标识、覆盖 20 种算法（SHA-256、Scrypt、KHeavyHash、X11、Equihash、EthHash / EtcHash、Octopus、KawPoW、RandomX、Blake3、BeamHash、Dynex、Verthash、FishHash、PearlHash、FiroPoW、Poseidon2、nebhash 等）。
+其中 RELAY / MHS 是两个专用通道标识， RELAY 表示纯转发,不抽水,  MHS 表示加密隧道, 用于本地矿场端）。
 
-`btc` `bch` `bsv` `fb` `xec` `dgb` `nmc` `ppc` `ela` `maza` `sys` `ltc` `doge` `kyp` `kmd` `gael` `dash` `kas` `kls` `etc` `ethw` `xmr` `zeph` `qrl` `rvn` `cfx` `alph` `ckb` `ergo` `nexa` `zec` `prl` `firo` `flux` `dcr` `neox` `xna` `beam` `dnx` `vtc` `abel` `xel` `iron` `cas` `btgs` `fix` `qtc` `nito` `quai_sha256` `quai_scrypt` `quai_kawpow` `krgn_x11` `krgn_equihash` `krgn_kawpow`
+`btc` `bch` `bsv` `fb` `xec` `dgb` `nmc` `ppc` `ela` `maza` `sys` `ltc` `doge` `kyp` `kmd` `gael` `dash` `kas` `kls` `etc` `ethw` `xmr` `zeph` `qrl` `rvn` `cfx` `alph` `ckb` `ergo` `nexa` `zec` `prl` `firo` `flux` `dcr` `neox` `xna` `beam` `dnx` `vtc` `abel` `xel` `iron` `cas` `btgs` `fix` `qtc` `nito` `quai_sha256` `quai_scrypt` `quai_kawpow` `krgn_x11` `krgn_equihash` `krgn_kawpow` `neb` 
 
-另有 `relay`（纯转发）与 `_mhs_`（加密隧道接入）两个业务通道。添加端口时币种用上面的标识填写，不必纠结算法。
+PRL珍珠币大部分矿池可以正常转发, 只有pearlhash.xyz无法转发.
 
 ## 安装
 
 ### 在线一键安装
 
-Linux（一行命令，自动进入交互向导）：
+Linux：
 
 ```bash
 sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/viponedream/mhminer/main/scripts/install-linux.sh)'
@@ -48,7 +52,9 @@ Windows 普通用户（不需管理员，登录时启动）：
 iwr -useb https://raw.githubusercontent.com/viponedream/mhminer/main/scripts/install-windows-user.ps1 | iex
 ```
 
-Linux 若用管道写法 `curl ... | sudo bash`，stdin 被占用会走默认配置、不进向导；macOS 加 `--yes` 同样免交互。也可先把脚本下载到本地审阅后再运行。
+|   |   |
+| - | - |
+|   |   |
 
 ### 从仓库文件安装
 
@@ -64,11 +70,11 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1        # 
 powershell -ExecutionPolicy Bypass -File .\scripts\install-windows-user.ps1   # 普通用户版
 ```
 
-| 平台 | 程序目录 | 数据文件 |
-|---|---|---|
-| Linux | `/root/mhminer` | `/root/mhminer/mhdata` |
-| macOS | `/Library/mhminer` | `/Library/mhminer/mhdata` |
-| Windows | `C:\mhminer` | `C:\mhminer\mhdata` |
+| 平台      | 程序目录               | 数据文件                      |
+| ------- | ------------------ | ------------------------- |
+| Linux   | `/root/mhminer`    | `/root/mhminer/mhdata`    |
+| macOS   | `/Library/mhminer` | `/Library/mhminer/mhdata` |
+| Windows | `C:\mhminer`       | `C:\mhminer\mhdata`       |
 
 离线安装时把对应平台的二进制放到脚本同目录，加 `--source local`（Linux/macOS）或 `-SourceMode local`（Windows）。
 
@@ -90,9 +96,9 @@ Windows / Linux 卸载后程序和数据文件保留；macOS 脚本会删除安�
 
 ## 管理后台
 
-服务启动后访问 `http://127.0.0.1:8888/`（实际地址以设置页为准）。默认账号密码 `admin/admin`，登录后请尽快修改。
+服务启动后访问 `http://实际ip:8888/`。默认账号密码 `admin/admin`，登录后请尽快修改。
 
-查看当前凭据（在本机执行，输出为明文，不要外传）：
+查看当前密码：
 
 ```bash
 sudo /root/mhminer/mhminer -show-credentials        # Linux
@@ -110,7 +116,8 @@ mhminer                        前台启动服务（无参数）
 mhminer -d                     后台运行（Unix；由 systemd 等托管时保持前台）
 mhminer -start                 后台启动（已运行则不重复启动）
 mhminer -stop                  停止后台实例
-mhminer -c                     矿场端形态：仅 _mhs_ 隧道接入币种
+mhminer -c                     矿场端形态：仅 MHS 隧道接入
+                              （默认起管理面但不弹窗；想弹控制台加 -start-web）
 mhminer version                查看版本
 mhminer -show-credentials      查看后台登录凭据
 mhminer -export-config <路径>  导出整库快照
@@ -118,6 +125,6 @@ mhminer -import-config <路径>  导入迁移包
 mhminer -h                     查看全部参数
 ```
 
-一切设置都在后台页面修改，配置保存在程序同目录的 `mhdata`。旧格式数据库不支持，需要从旧库迁移请先查看 [USER-MANUAL.md](USER-MANUAL.md) 第 7 章。
+一切设置都在后台页面修改，配置保存在程序同目录的 `mhdata`。
 
-更多说明见 [USER-MANUAL.md](USER-MANUAL.md)（安装、配置、运维、FAQ）；开发者资料见 `DEVELOPMENT.md`。
+
