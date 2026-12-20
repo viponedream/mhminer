@@ -1,23 +1,23 @@
 {
-  "version": "v0.1.0-202612181327",
-  "generated_at": "2026-12-18T05:33:19.8722685Z",
+  "version": "v0.1.0-202612201524",
+  "generated_at": "2026-12-20T07:30:18.8859016Z",
   "schema_version": 4,
   "integrity_algorithm": "HMAC-SHA256/MHINT-v1",
   "assets": {
     "linux-amd64": {
-      "name": "mhminer-linux-amd64-v0.1.0-202612181327",
-      "sha256": "1adb7e0d98f04cbe4f21fa82b3c8d53189ae9e6a344074c29c37618919d2678f",
-      "size": 12983976
+      "name": "mhminer-linux-amd64-v0.1.0-202612201524",
+      "sha256": "74f522d02c7eb591c0bd82302ebd0a657dcd429d1d88720f79cada837ac15102",
+      "size": 13035176
     },
     "linux-arm64": {
-      "name": "mhminer-linux-arm64-v0.1.0-202612181327",
-      "sha256": "0b128664fca2d9f0f98db28957b573b0a056eb216d82f1eea53ae4515999e971",
-      "size": 11685400
+      "name": "mhminer-linux-arm64-v0.1.0-202612201524",
+      "sha256": "638af2572d3d5b8472e3f1f40f7fd5b77c3af820fcce22ba0a02e328494a12a5",
+      "size": 11738904
     },
     "windows-amd64": {
-      "name": "mhminer-windows-amd64-v0.1.0-202612181327.exe",
-      "sha256": "39e793a27f6cdfc3fbb32999e11f5de7ed278587c35e3950be9ac4176c47f5ea",
-      "size": 15444480
+      "name": "mhminer-windows-amd64-v0.1.0-202612201524.exe",
+      "sha256": "3836713ddf8d9f24eaf52d7b032518d44c66e11c5ab41ba22a53d4737ef77359",
+      "size": 15529984
     }
   }
 }
