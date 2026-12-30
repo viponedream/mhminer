@@ -1,3 +1,0 @@
-mhminer -c
-
-
