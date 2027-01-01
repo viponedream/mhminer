@@ -2,7 +2,7 @@
 # mhminer 安装 / 更新 / 卸载（Linux，systemd 系统服务）。
 #
 # 用法：
-#   sudo ./scripts/install-linux.sh [--scope auto|system] [--source auto|local|remote] [--base <url>] [--bin <file>] [--dir <dir>] [--mode server|client] [--dry-run]
+#   sudo ./scripts/install-linux.sh [--scope auto|system] [--source auto|local|remote] [--base <url>] [--bin <file>] [--dir <dir>] [--mode server|client] [--open-all-tcp|--no-open-all-tcp] [--dry-run]
 #   sudo ./scripts/install-linux.sh --scope system --source local
 #   sudo ./scripts/install-linux.sh                    # 无参数 → 交互向导
 #   sudo ./scripts/install-linux.sh --interactive      # 强制向导
@@ -10,11 +10,13 @@
 #   sudo ./scripts/install-linux.sh --uninstall
 #
 # 执行前提：Linux + systemd + root/sudo；远程源可选 curl 或 wget。
-# 输入参数：--scope auto|system（user 会被拒绝）、--bin <文件>、--dir <安装目录>、--mode server|client、--source、--base、--dry-run、--uninstall、--interactive|-i、--yes|-y、-h|--help。
+# 输入参数：--scope auto|system（user 会被拒绝）、--bin <文件>、--dir <安装目录>、--mode server|client、--source、--base、--open-all-tcp|--no-open-all-tcp、--dry-run、--uninstall、--interactive|-i、--yes|-y、-h|--help。
 #   --dir 同时决定数据文件位置；本脚本没有独立的数据目录参数。
 # 输出：安装目录中的程序、服务定义、状态与日志提示。
-# 权限与副作用：仅以 root 写入系统服务目录并设置开机自启，不配置防火墙；非 root 或非 system 权限直接退出。
-# 平台差异：仅适用于 systemd 的 Linux；路径含空格不受支持。架构按 uname -m 选择，其它架构按 amd64 处理。
+# 权限与副作用：仅以 root 写入系统服务目录并设置开机自启；默认放行全部 TCP 入站端口（--no-open-all-tcp 可关闭），卸载不回滚防火墙规则；非 root 或非 system 权限直接退出。
+# 平台差异：适用于 systemd 的 Linux（已在 CentOS / Debian / Ubuntu 及派生发行版适配；
+#   防火墙按 ufw → firewalld → nftables → iptables/ip6tables 自动选择）；
+#   路径含空格不受支持。架构按 uname -m 选择，其它架构按 amd64 处理。
 # 失败与回滚：失败处即停止，已复制的文件或已启用的服务不会自动恢复。
 # 幂等性：重装会覆盖程序和服务定义；重复卸载会跳过不存在的服务，并保留数据与已安装程序。
 # 卸载残留：--uninstall 只移除服务定义与开机启用，不删除安装目录与数据。
@@ -44,6 +46,8 @@ SOURCE_MODE="auto"
 BASE="${MHMINER_INSTALL_BASE:-https://raw.githubusercontent.com/viponedream/mhminer/main/dist}"
 BASE="${BASE%/}"
 DRY_RUN=0
+# 防火墙：默认放行全部 TCP 入站端口，--no-open-all-tcp 可关闭自动配置。
+OPEN_ALL_TCP=1
 # 本地源基准取脚本所在目录：sudo 从任意 CWD 调用也能找到用户放在脚本旁的二进制。
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PLATFORM="linux-amd64"
@@ -69,6 +73,8 @@ while [ $# -gt 0 ]; do
     --mode) MODE="$2"; shift 2 ;;
     --source) SOURCE_MODE="$2"; shift 2 ;;
     --base) BASE="${2%/}"; shift 2 ;;
+    --open-all-tcp) OPEN_ALL_TCP=1; shift ;;
+    --no-open-all-tcp) OPEN_ALL_TCP=0; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --interactive|-i) INTERACTIVE=1; shift ;;
     --yes|-y) YES=1; shift ;;
@@ -185,7 +191,7 @@ run_wizard() {
     if [ -n "$detected" ]; then DIR="$detected"; DATA="$detected/mhdata"; DIR_SET=1; fi
   fi
 
-  echo "配置: 操作=$act 权限=system 源=$SOURCE_MODE 目录=$DIR 形态=$MODE" >&2
+  echo "配置: 操作=$act 权限=system 源=$SOURCE_MODE 目录=$DIR 形态=$MODE 防火墙=$([ "$OPEN_ALL_TCP" = "1" ] && echo '放行全部TCP' || echo '不改')" >&2
   if ! confirm "按以上配置继续" "y"; then
     echo "已取消" >&2
     exit 0
@@ -215,7 +221,34 @@ if [ "$(id -u)" != "0" ]; then
   echo "错误: 仅支持 system 权限开机自启，请用 sudo/root 运行（--scope user 已停用）" >&2
   exit 1
 fi
+# 发行版识别：仅用于安装日志与排障，不作为安装门槛；其它 systemd 发行版同样可运行。
+# 覆盖 CentOS/RHEL 系（firewalld）与 Debian/Ubuntu 系（ufw / nftables / iptables）。
+detect_os() {
+  local id="" ver="" pretty=""
+  if [ -r /etc/os-release ]; then
+    id="$(sed -n 's/^ID=//p' /etc/os-release | head -n 1 | tr -d '"')"
+    ver="$(sed -n 's/^VERSION_ID=//p' /etc/os-release | head -n 1 | tr -d '"')"
+    pretty="$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release | head -n 1 | tr -d '"')"
+  elif [ -r /etc/redhat-release ]; then
+    id="centos"
+    pretty="$(cat /etc/redhat-release)"
+  fi
+  # 老版 os-release 可能缺 ID 字段，回退 redhat-release 识别 RHEL 系。
+  if [ -z "$id" ] && [ -r /etc/redhat-release ]; then
+    id="centos"
+    [ -z "$pretty" ] && pretty="$(cat /etc/redhat-release)"
+  fi
+  case "$id" in
+    centos|rhel|almalinux|rocky|fedora|ol) OS_FAMILY="rhel" ;;
+    debian|ubuntu|linuxmint|pop|raspbian|kali) OS_FAMILY="debian" ;;
+    *) OS_FAMILY="other" ;;
+  esac
+  OS_ID="${id:-unknown}"
+  OS_PRETTY="${pretty:-${id:-unknown}${ver:+ $ver}}"
+}
 echo "安装权限: $EFFECTIVE_SCOPE"
+detect_os
+echo "操作系统: $OS_PRETTY ($OS_ID / $OS_FAMILY)"
 
 # 只允许两种启动形态；server 不附加参数，client 在 ExecStart 尾部追加 -c。
 case "$MODE" in
@@ -227,6 +260,75 @@ esac
 # 仅 system 权限：固定走系统总线。
 systemctl_ctl() {
   systemctl "$@"
+}
+
+# 放行全部 TCP 入站端口：只新增放行规则，不删除/清空用户已有规则。
+# 按发行版常见配置依次适配 ufw(Debian/Ubuntu) → firewalld(CentOS/RHEL) →
+# nftables(新版最小安装) → iptables/ip6tables(传统/兼容层)；只告警不阻断安装。
+# 云厂商安全组/上游防火墙不在本机可控范围。
+open_all_tcp() {
+  local done=0
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi '^Status: active'; then
+    if ufw allow proto tcp from any to any >/dev/null 2>&1; then
+      echo "防火墙: ufw 已放行全部 TCP 入站端口（幂等，重复执行不会重复加规则）"
+      done=1
+    else
+      echo "警告: ufw 放行全部 TCP 失败，请手工执行: ufw allow proto tcp from any to any" >&2
+    fi
+  elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    if firewall-cmd --permanent --add-port=1-65535/tcp >/dev/null 2>&1 && firewall-cmd --reload >/dev/null 2>&1; then
+      echo "防火墙: firewalld 已放行全部 TCP 入站端口 (1-65535/tcp)"
+      done=1
+    else
+      echo "警告: firewalld 放行全部 TCP 失败，请手工执行: firewall-cmd --permanent --add-port=1-65535/tcp && firewall-cmd --reload" >&2
+    fi
+  elif command -v nft >/dev/null 2>&1; then
+    # 有 inet filter input 就插到链首（避免链尾 drop 抢先）；否则建独立 base chain。
+    if nft list chain inet filter input >/dev/null 2>&1; then
+      if nft list chain inet filter input 2>/dev/null | grep -Eq 'tcp[[:space:]]+accept'; then
+        echo "防火墙: nftables (inet filter input) 已放行全部 TCP 入站端口"
+        done=1
+      elif nft insert rule inet filter input tcp accept >/dev/null 2>&1; then
+        echo "防火墙: nftables (inet filter input) 已放行全部 TCP 入站端口"
+        done=1
+      else
+        echo "警告: nftables 插入放行规则失败（需 root/CAP_NET_ADMIN）" >&2
+      fi
+    else
+      if ! nft list chain inet filter mhminer_tcp >/dev/null 2>&1; then
+        nft add chain inet filter mhminer_tcp '{ type filter hook input priority 0; policy accept; }' >/dev/null 2>&1 || true
+      fi
+      if nft list chain inet filter mhminer_tcp 2>/dev/null | grep -Eq 'tcp[[:space:]]+accept'; then
+        echo "防火墙: nftables (inet filter mhminer_tcp) 已放行全部 TCP 入站端口"
+        done=1
+      elif nft add rule inet filter mhminer_tcp tcp accept >/dev/null 2>&1; then
+        echo "防火墙: nftables (inet filter mhminer_tcp) 已放行全部 TCP 入站端口"
+        done=1
+      else
+        echo "警告: nftables 放行全部 TCP 失败（可能缺少 inet filter 表或权限不足）" >&2
+      fi
+    fi
+  else
+    if command -v iptables >/dev/null 2>&1; then
+      if iptables -C INPUT -p tcp -j ACCEPT >/dev/null 2>&1 || iptables -I INPUT -p tcp -j ACCEPT >/dev/null 2>&1; then
+        echo "防火墙: iptables 已放行全部 TCP 入站端口"
+        done=1
+      else
+        echo "警告: iptables 放行全部 TCP 失败（需 root/CAP_NET_ADMIN）" >&2
+      fi
+    fi
+    if command -v ip6tables >/dev/null 2>&1; then
+      if ip6tables -C INPUT -p tcp -j ACCEPT >/dev/null 2>&1 || ip6tables -I INPUT -p tcp -j ACCEPT >/dev/null 2>&1; then
+        echo "防火墙: ip6tables 已放行全部 TCP 入站端口"
+        done=1
+      else
+        echo "警告: ip6tables 放行全部 TCP 失败（可忽略，如未启用 IPv6）" >&2
+      fi
+    fi
+  fi
+  if [ "$done" -eq 0 ]; then
+    echo "警告: 未检测到可自动配置的本机防火墙，若外部仍无法访问请检查云厂商安全组/上游防火墙" >&2
+  fi
 }
 
 # 版本不更高而跳过二进制替换时也要确认开机自启；install/update 正常路径复用同一函数。
@@ -266,6 +368,10 @@ EOF
     return 1
   fi
   echo "开机自启: 已确认 $UNIT enabled 并运行"
+  # 安装/更新（含版本跳过分支）统一确保 TCP 端口放行，避免「装好了却打不开」。
+  if [ "$OPEN_ALL_TCP" = "1" ]; then
+    open_all_tcp
+  fi
 }
 
 if [ "$UNINSTALL" = "1" ]; then
@@ -298,7 +404,7 @@ if [ "$UNINSTALL" = "1" ]; then
   rm -f "$UNIT_DIR/$UNIT"
   # 重新加载对应权限的 systemd 配置；失败只报告被抑制，脚本仍以成功退出。
   systemctl_ctl daemon-reload || true
-  echo "后台已停止、开机自启已取消，已移除 $UNIT（数据目录 $DATA 保留：卸载程序不等于销毁配置与凭据）"
+  echo "后台已停止、开机自启已取消，已移除 $UNIT（数据目录 $DATA 保留：卸载程序不等于销毁配置与凭据；防火墙已放行的 TCP 规则亦保留）"
   if [ "$state" = "active" ]; then
     echo "警告: $UNIT 仍报告 active，请手工检查" >&2
     exit 1
@@ -541,7 +647,8 @@ fi
 echo "决策:      候选版本更高，可继续"
 
 if [ "$DRY_RUN" = "1" ]; then
-  echo "dry-run: 仅解析安装源，未安装、未写 unit、未操作 systemd"
+  echo "dry-run: 仅解析安装源，未安装、未写 unit、未操作 systemd、未改防火墙"
+  echo "dry-run: 防火墙计划: $([ "$OPEN_ALL_TCP" = "1" ] && echo '放行全部 TCP 入站端口' || echo '不修改防火墙')"
   exit 0
 fi
 
